@@ -32,14 +32,14 @@
 
 ## Features
 
-- **Battery right in your taskbar** — Shows your mouse battery next to the taskbar arrow, with two icon styles (**Number + Bar** or **Battery Icon**) and an optional dark backdrop so it stays easy to read even on a clear taskbar.
-- **Clear charging look** — Lights up with a green border and lightning bolt while charging, and smooths out sudden battery jumps when plugging in or unplugging.
-- **Time left & 24-hour graph** — Shows an estimate of how much battery time you have left (or how long until full), how long since your last full charge, and a simple 24-hour battery graph.
-- **Quick DPI & polling-rate controls** — Switch DPI presets, adjust to a custom DPI with the buttons or your scroll wheel, and change polling rates (`1K / 2K / 4K / 8K`) right from the popup.
-- **Switches mice automatically** — Plug in a charging cable or pick up another compatible wireless mouse and the app switches over on its own.
-- **Battery notifications** — Pick your own low-battery alert level (`15%`, `20%`, `25%`, or `30%`) and get notified when your mouse hits `100%` so you can unplug.
-- **Tiny & game-friendly** — Uses only ~3 MB of memory, does not draw overlays over your games, and never interferes with mouse movement or games.
-- **Update alerts** — Automatically lets you know inside the menu whenever a newer version is released.
+- **Live battery in your taskbar** — Clear to read, even on a transparent taskbar.
+- **Charging indicator** — Green border and lightning bolt while plugged in.
+- **Time left & 24h graph** — Estimates battery life and tracks your daily usage.
+- **DPI & polling rate** — Switch presets, set custom DPI, and pick `1K–8K` polling.
+- **Low & full alerts** — Notifies you when battery runs low or hits `100%`.
+- **Auto-switches mice** — Plug in or pick up another mouse and it updates automatically.
+- **Tiny & game-friendly** — Uses ~3 MB of memory with no overlays over your games.
+- **Update alerts** — Lets you know inside the menu when a new version is out.
 
 ---
 

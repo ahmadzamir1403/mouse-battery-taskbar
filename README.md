@@ -15,6 +15,10 @@ A tiny (~550 KB, ~3 MB RAM), zero-dependency native Rust Windows system tray bat
   - Zero persistent always-on-top overlays (`WS_EX_TOPMOST` is stripped whenever the flyout is closed)
   - Briefly opens only the vendor telemetry interface (`UsagePage 0xFF02`), never the mouse pointer interface (`0x0001:0x0002`)
 - **Built-In Diagnostic Log**: Rotating `%LocalAppData%\MouseBatteryTaskbar\app.log` accessible from the tray right-click menu.
+- **Lightweight Update Checker**: Quietly checks GitHub Releases on startup (or via right-click → **Check for Updates**) and displays an in-flyout banner linking straight to the latest release — never silently downloads or modifies executables.
+
+## Download / Updating
+Grab the latest standalone `MouseBatteryTaskbar.exe` from the [Releases](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest) page. Because all settings and battery history live in `%LocalAppData%\MouseBatteryTaskbar\`, updating is just replacing the `.exe` and opening it.
 
 ## Building From Source
 

@@ -19,6 +19,7 @@ mod history;
 mod logger;
 mod settings;
 mod tray_icon;
+mod updater;
 mod win32;
 
 use std::ptr;
@@ -38,12 +39,14 @@ use settings::{
     is_light_taskbar, is_startup_enabled, promote_own_tray_icon, set_startup_enabled, AppSettings,
 };
 use tray_icon::{create_battery_hicon, TrayIconStyle};
+use updater::{check_latest_release, open_url_in_browser, releases_page_url, UpdateInfo, CURRENT_VERSION};
 use win32::*;
 
 const HOST_CLASS: &str = "MouseBatteryRustHost";
 const TRAY_ICON_ID: u32 = 1;
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
 const WM_POLL_RESULT: u32 = WM_APP + 2;
+const WM_UPDATE_RESULT: u32 = WM_APP + 3;
 const THEME_TIMER_ID: usize = 101;
 const PROMOTE_TIMER_ID: usize = 102;
 const DEVCHANGE_TIMER_ID: usize = 103;
@@ -56,12 +59,18 @@ const CMD_COLOR: usize = 1005;
 const CMD_ALERTS: usize = 1006;
 const CMD_TEST_ALERT: usize = 1007;
 const CMD_OPEN_LOG: usize = 1008;
-const CMD_STARTUP: usize = 1009;
-const CMD_QUIT: usize = 1010;
+const CMD_CHECK_UPDATE: usize = 1009;
+const CMD_STARTUP: usize = 1010;
+const CMD_QUIT: usize = 1011;
 
 struct PollPacket {
     devices: Vec<DetectedDevice>,
     live: Option<BatteryReading>,
+}
+
+struct UpdateCheckPacket {
+    manual: bool,
+    info: Option<UpdateInfo>,
 }
 
 struct AppState {
@@ -76,6 +85,8 @@ struct AppState {
     is_light: bool,
     flyout: Box<FlyoutState>,
     pending_poll: Arc<Mutex<Option<PollPacket>>>,
+    pending_update: Arc<Mutex<Option<UpdateCheckPacket>>>,
+    latest_update: Option<UpdateInfo>,
     force_poll_flag: Arc<Mutex<bool>>,
     stop_flag: Arc<Mutex<bool>>,
     promote_attempts: u8,
@@ -180,6 +191,7 @@ fn main() {
         let taskbar_created_msg = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
 
         let pending_poll = Arc::new(Mutex::new(None));
+        let pending_update = Arc::new(Mutex::new(None));
         let force_poll_flag = Arc::new(Mutex::new(true));
         let stop_flag = Arc::new(Mutex::new(false));
 
@@ -195,6 +207,8 @@ fn main() {
             is_light: is_light_taskbar(),
             flyout,
             pending_poll: Arc::clone(&pending_poll),
+            pending_update: Arc::clone(&pending_update),
+            latest_update: None,
             force_poll_flag: Arc::clone(&force_poll_flag),
             stop_flag: Arc::clone(&stop_flag),
             promote_attempts: 0,
@@ -212,6 +226,9 @@ fn main() {
         app.add_or_update_tray_icon();
         SetTimer(host_hwnd, PROMOTE_TIMER_ID, 400, ptr::null());
         SetTimer(host_hwnd, THEME_TIMER_ID, 2000, ptr::null());
+
+        // Silent one-shot GitHub Releases version check shortly after startup
+        app.spawn_update_check(false, 8);
 
         // Background HID battery polling thread with optimal adaptive cadence
         let hwnd_raw = host_hwnd as usize;
@@ -396,6 +413,66 @@ impl AppState {
     fn request_poll(&self) {
         if let Ok(mut f) = self.force_poll_flag.lock() {
             *f = true;
+        }
+    }
+
+    fn spawn_update_check(&self, manual: bool, delay_secs: u64) {
+        let hwnd_raw = self.host_hwnd as usize;
+        let slot = Arc::clone(&self.pending_update);
+        thread::spawn(move || {
+            if delay_secs > 0 {
+                thread::sleep(Duration::from_secs(delay_secs));
+            }
+            let info = check_latest_release();
+            if let Ok(mut g) = slot.lock() {
+                *g = Some(UpdateCheckPacket { manual, info });
+            }
+            unsafe {
+                PostMessageW(hwnd_raw as HWND, WM_UPDATE_RESULT, 0, 0);
+            }
+        });
+    }
+
+    fn apply_update_check(&mut self, pkt: UpdateCheckPacket) {
+        match pkt.info {
+            Some(info) => {
+                log_line(
+                    "UPD",
+                    &format!(
+                        "Checked GitHub latest={} current=v{} newer={}",
+                        info.latest_tag, CURRENT_VERSION, info.is_newer
+                    ),
+                );
+                if info.is_newer {
+                    self.flyout.update_tag = Some(info.latest_tag.clone());
+                    let msg = format!(
+                        "Version {} is available on GitHub (current: v{}). Click the update banner in the flyout to open the release page.",
+                        info.latest_tag, CURRENT_VERSION
+                    );
+                    if pkt.manual {
+                        self.show_battery_notification("Update Available", &msg, NIIF_INFO);
+                    }
+                    self.latest_update = Some(info);
+                    self.sync_flyout();
+                } else {
+                    self.flyout.update_tag = None;
+                    self.latest_update = None;
+                    if pkt.manual {
+                        let msg = format!("You are running the latest version (v{}).", CURRENT_VERSION);
+                        self.show_battery_notification("Up to Date", &msg, NIIF_INFO);
+                    }
+                }
+            }
+            None => {
+                log_line("UPD", "Update check failed or no releases published yet");
+                if pkt.manual {
+                    self.show_battery_notification(
+                        "Update Check",
+                        "Could not reach GitHub Releases right now. Try again later.",
+                        NIIF_WARNING,
+                    );
+                }
+            }
         }
     }
 
@@ -1071,6 +1148,12 @@ impl AppState {
                 CMD_OPEN_LOG,
                 wide("Open Diagnostic Log").as_ptr(),
             );
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_CHECK_UPDATE,
+                wide(&format!("Check for Updates (v{})", CURRENT_VERSION)).as_ptr(),
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(
                 menu,
@@ -1118,6 +1201,9 @@ impl AppState {
                 }
                 CMD_OPEN_LOG => {
                     open_log_file();
+                }
+                CMD_CHECK_UPDATE => {
+                    self.spawn_update_check(true, 0);
                 }
                 CMD_STARTUP => handle_flyout_action(FlyoutAction::ToggleStartup),
                 CMD_QUIT => handle_flyout_action(FlyoutAction::Quit),
@@ -1282,6 +1368,17 @@ fn handle_flyout_action(act: FlyoutAction) {
             FlyoutAction::ToggleStartup => {
                 set_startup_enabled(!is_startup_enabled());
             }
+            FlyoutAction::OpenUpdate => {
+                let url = app
+                    .latest_update
+                    .as_ref()
+                    .map(|u| u.release_url.clone())
+                    .unwrap_or_else(releases_page_url);
+                log_line("UPD", &format!("Opening release page: {}", url));
+                open_url_in_browser(&url);
+                app.flyout.begin_close();
+                return;
+            }
             FlyoutAction::Refresh => {
                 app.request_poll();
             }
@@ -1379,6 +1476,13 @@ unsafe extern "system" fn host_wnd_proc(
             let pkt = app.pending_poll.lock().ok().and_then(|mut g| g.take());
             if let Some(p) = pkt {
                 app.apply_poll_packet(p);
+            }
+            0
+        }
+        WM_UPDATE_RESULT => {
+            let pkt = app.pending_update.lock().ok().and_then(|mut g| g.take());
+            if let Some(p) = pkt {
+                app.apply_update_check(p);
             }
             0
         }

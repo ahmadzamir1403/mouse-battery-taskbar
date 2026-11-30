@@ -31,6 +31,7 @@ pub enum FlyoutAction {
     ToggleColor,
     ToggleAlerts,
     ToggleStartup,
+    OpenUpdate,
     Refresh,
     Quit,
 }
@@ -75,18 +76,17 @@ pub struct FlyoutState {
     pub est_primary: String,
     pub est_secondary: String,
     pub sparkline: Vec<HistoryPoint>,
+    pub update_tag: Option<String>,
 }
 
 impl FlyoutState {
     pub fn logical_width() -> f32 {
         344.0
     }
-    pub fn logical_height() -> f32 {
-        // Exact symmetric 16px outer padding:
-        // 16 + 198 (hero + estimate + 24h sparkline) + 10 + 76 (DPI stages + custom editor)
-        // + 10 + 34 (polling rate) + 10 + 34 (devices) + 10 + 34 (icon style) + 10 + 34 (low alert)
-        // + 10 + 140 (4 toggles) + 12 + 34 (footer) + 16 = 688
-        688.0
+    pub fn logical_height(&self) -> f32 {
+        // Exact symmetric 16px outer padding (+44px only when an update banner is shown)
+        let extra = if self.update_tag.is_some() { 44.0 } else { 0.0 };
+        688.0 + extra
     }
     fn shadow_pad() -> f32 {
         14.0
@@ -141,6 +141,7 @@ impl FlyoutState {
                 est_primary: String::new(),
                 est_secondary: String::new(),
                 sparkline: Vec::new(),
+                update_tag: None,
             });
 
             let title = wide("Mouse Battery");
@@ -193,7 +194,7 @@ impl FlyoutState {
         self.dpi_scale = dpi_scale.max(1.0);
         let pad = (Self::shadow_pad() * self.dpi_scale).round() as i32;
         let card_w = (Self::logical_width() * self.dpi_scale).round() as i32;
-        let card_h = (Self::logical_height() * self.dpi_scale).round() as i32;
+        let card_h = (self.logical_height() * self.dpi_scale).round() as i32;
 
         let mut mon_rect = RECT {
             left: 0,
@@ -430,7 +431,7 @@ impl FlyoutState {
         let s = self.dpi_scale;
         let pad = Self::shadow_pad() * s;
         let cw = Self::logical_width() * s;
-        let ch = Self::logical_height() * s;
+        let ch = self.logical_height() * s;
         let total_w = (cw + pad * 2.0).round() as i32;
         let total_h = (ch + pad * 2.0).round() as i32;
 
@@ -1161,8 +1162,56 @@ impl FlyoutState {
             });
         }
 
-        // ── 6. FOOTER ACTIONS ───────────────────────────────────────────────────
-        let foot_y = tog_y + tog_h + 12.0 * s;
+        // ── 6. OPTIONAL UPDATE BANNER + FOOTER ACTIONS ──────────────────────────
+        let mut foot_y = tog_y + tog_h + 12.0 * s;
+        if let Some(tag) = self.update_tag.clone() {
+            let upd_h = 34.0 * s;
+            let upd_label = format!("Update {} available  ↗", tag);
+            let hovered = self.hovered == FlyoutAction::OpenUpdate;
+            let pressed = self.pressed == FlyoutAction::OpenUpdate;
+            let bg = argb(
+                if pressed { 74 } else if hovered { 58 } else { 40 },
+                56,
+                189,
+                248,
+            );
+            let txt = if light {
+                argb(255, 3, 105, 161)
+            } else {
+                argb(255, 125, 211, 252)
+            };
+            canvas.fill_rounded_rect(ix, foot_y, iw, upd_h, 10.0 * s, bg);
+            canvas.draw_rounded_rect(
+                ix,
+                foot_y,
+                iw,
+                upd_h,
+                10.0 * s,
+                argb(72, 56, 189, 248),
+                1.0,
+            );
+            canvas.draw_text(
+                &upd_label,
+                ix,
+                foot_y,
+                iw,
+                upd_h,
+                "Segoe UI Semibold",
+                12.2 * s,
+                false,
+                txt,
+                1,
+            );
+            self.zones.push(HitZone {
+                x: ix,
+                y: foot_y,
+                w: iw,
+                h: upd_h,
+                action: FlyoutAction::OpenUpdate,
+            });
+            foot_y += upd_h + 10.0 * s;
+        }
+
         let foot_h = 34.0 * s;
         let ref_w = iw * 0.62;
         let quit_w = iw - ref_w - 8.0 * s;

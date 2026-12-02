@@ -121,7 +121,8 @@ fn main() {
     log_line(
         "BOOT",
         &format!(
-            "MouseBatteryTaskbar v2.1 started (cached={}% mv={} chg={} hz={} dpi={} dev='{}')",
+            "MouseBatteryTaskbar v{} started (cached={}% mv={} chg={} hz={} dpi={} dev='{}')",
+            CURRENT_VERSION,
             settings.last_percent,
             settings.last_voltage_mv,
             settings.last_charging,
@@ -508,41 +509,63 @@ impl AppState {
         50
     }
 
+    /// Returns true if two `VID:PID` device keys share the same USB vendor ID
+    /// (e.g., wireless dongle `373B:101B` and wired USB mode `373B:1016` of the same mouse).
+    fn same_vendor(a: &str, b: &str) -> bool {
+        let va = a.split(':').next().unwrap_or("");
+        let vb = b.split(':').next().unwrap_or("");
+        !va.is_empty() && va.eq_ignore_ascii_case(vb)
+    }
+
     /// Computes live voltage-calibrated display % while charging by measuring the exact
-    /// USB internal-resistance spike (`charge_mv_spike`) at plug-in and tapering it
-    /// smoothly as cell voltage approaches 4.20 V.
+    /// USB constant-current (CC) voltage spike (`charge_mv_spike`) during the first ~65s
+    /// of plug-in and tapering it only during the constant-voltage (CV) phase (> 4150 mV).
     fn calibrate_charging_percent(&mut self, live: &BatteryReading, now: u64) -> i32 {
         if live.raw_percent >= 100 {
             return 100;
         }
 
-        // Measure the exact initial voltage jump on the first charging sample
-        if self.settings.charge_mv_spike <= 0 && self.settings.pre_charge_mv > 3300 && live.voltage_mv > 3500 {
-            let measured = (live.voltage_mv - self.settings.pre_charge_mv).clamp(40, 260);
-            self.settings.charge_mv_spike = measured;
-            log_line(
-                "CAL",
-                &format!(
-                    "Measured USB charge voltage spike: +{} mV (pre={} mV -> chg={} mV)",
-                    measured, self.settings.pre_charge_mv, live.voltage_mv
-                ),
-            );
+        let elapsed = now.saturating_sub(self.settings.charge_start_epoch);
+
+        // Measure and refine the settled CC voltage spike over the first ~65s of charging,
+        // since the USB charger IC takes ~30-50s to ramp up to full CC current.
+        if elapsed <= 65 && self.settings.pre_charge_mv > 3300 && live.voltage_mv > 3500 {
+            let expected_ocv_gain = ((elapsed as i32) * 8) / 60;
+            let raw_jump = live.voltage_mv - self.settings.pre_charge_mv - expected_ocv_gain;
+            if raw_jump >= 60 {
+                let measured = raw_jump.clamp(60, 240);
+                if measured > self.settings.charge_mv_spike {
+                    self.settings.charge_mv_spike = measured;
+                    log_line(
+                        "CAL",
+                        &format!(
+                            "Measured USB charge voltage spike: +{} mV (pre={} mV -> chg={} mV, t={}s)",
+                            measured, self.settings.pre_charge_mv, live.voltage_mv, elapsed
+                        ),
+                    );
+                }
+            }
         }
 
         let spike = if self.settings.charge_mv_spike > 0 {
             self.settings.charge_mv_spike
+        } else if elapsed <= 65 && self.settings.pre_charge_mv > 3300 && live.voltage_mv > 3500 {
+            // Charger hasn't finished initial ramp yet; use instantaneous delta so display stays steady
+            (live.voltage_mv - self.settings.pre_charge_mv).clamp(0, 240)
         } else {
-            145 // Reasonable default if app started already plugged in
+            150 // Typical CC charge IR + polarization jump if app started already plugged in
         };
 
         let mut est = if live.voltage_mv >= 3500 {
-            let base_v = if self.settings.pre_charge_mv >= 3500 {
-                self.settings.pre_charge_mv
+            // CC phase (<= 4150 mV): constant current -> full spike subtraction.
+            // CV phase (> 4150 mV): current tapers smoothly toward 0 as cell reaches 4200 mV.
+            let taper = if live.voltage_mv <= 4150 {
+                1.0f32
             } else {
-                3750
+                (((4200 - live.voltage_mv).max(0) as f32) / 50.0)
+                    .clamp(0.0, 1.0)
+                    .sqrt()
             };
-            let denom = (4200 - base_v).max(80) as f32;
-            let taper = ((4200 - live.voltage_mv).max(0) as f32 / denom).clamp(0.0, 1.0);
             let est_ocv = (live.voltage_mv as f32 - spike as f32 * taper).round() as i32;
             Self::voltage_mv_to_pct(est_ocv)
         } else {
@@ -553,13 +576,20 @@ impl AppState {
         // Keep monotonic upward climb during an active charging session
         if self.settings.last_charging && self.settings.last_percent >= 0 {
             est = est.max(self.settings.last_percent);
-        } else if self.settings.pre_charge_pct >= 0
-            && now.saturating_sub(self.settings.charge_start_epoch) < 10800
-        {
+        } else if self.settings.pre_charge_pct >= 0 && elapsed < 10800 {
             est = est.max(self.settings.pre_charge_pct);
         }
 
-        est.min(live.raw_percent).clamp(1, 99)
+        // Allow smooth 95->99% climb during late CV trickle when firmware holds raw at 95%
+        let cap = if live.raw_percent >= 95 {
+            99
+        } else if self.settings.pre_charge_pct >= 0 {
+            live.raw_percent.max(self.settings.pre_charge_pct)
+        } else {
+            live.raw_percent
+        };
+
+        est.min(cap).clamp(1, 99)
     }
 
     fn compute_estimate(&self) -> (String, String) {
@@ -642,10 +672,21 @@ impl AppState {
         let stale_gap = self.settings.last_updated_epoch == 0
             || now.saturating_sub(self.settings.last_updated_epoch) > 7200;
 
+        let recent_transition = self.settings.last_updated_epoch > 0
+            && now.saturating_sub(self.settings.last_updated_epoch) <= 180;
+        let same_vendor_recent = !same_device
+            && recent_transition
+            && Self::same_vendor(&self.settings.last_device_key, &live.device_key);
+
         if live.charging {
             if !self.settings.last_charging {
-                if same_device && self.settings.last_percent >= 0 {
-                    // Avoid locking a bogus post-unplug surface-charge spike as pre_charge_pct
+                let wired_handoff = same_vendor_recent
+                    && self.settings.last_voltage_mv > 3300
+                    && (live.voltage_mv == 0
+                        || (live.voltage_mv >= self.settings.last_voltage_mv - 40
+                            && live.voltage_mv <= self.settings.last_voltage_mv + 280));
+                if (same_device || wired_handoff) && self.settings.last_percent >= 0 {
+                    // Carry pre-charge baseline across wireless dongle -> wired USB switch
                     self.settings.pre_charge_pct = self.settings.last_percent;
                     self.settings.pre_charge_mv = self.settings.last_voltage_mv;
                 } else {
@@ -657,8 +698,9 @@ impl AppState {
                 log_line(
                     "CHG",
                     &format!(
-                        "Charging started on {} (pre={}% {}mV, raw={}% {}mV)",
+                        "Charging started on {} (prev={}, pre={}% {}mV, raw={}% {}mV)",
                         live.device_key,
+                        self.settings.last_device_key,
                         self.settings.pre_charge_pct,
                         self.settings.pre_charge_mv,
                         live.raw_percent,
@@ -686,7 +728,11 @@ impl AppState {
             if live.raw_percent >= 100 && live.voltage_mv >= 4160 {
                 self.settings.last_full_charge_epoch = now;
             }
-            if same_device && prev_chg_pct >= 0 && live.raw_percent > prev_chg_pct + 4 && live.raw_percent < 100 {
+            if (same_device || same_vendor_recent)
+                && prev_chg_pct >= 0
+                && live.raw_percent > prev_chg_pct + 4
+                && live.raw_percent < 100
+            {
                 let capped = (prev_chg_pct + 3).min(live.raw_percent);
                 log_line(
                     "SMOOTH",

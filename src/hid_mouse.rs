@@ -178,11 +178,11 @@ pub fn enumerate_devices() -> Vec<DetectedDevice> {
 
                 let key = format!("{:04X}:{:04X}", attr.VendorID, attr.ProductID);
                 let product_name = if prod.is_empty() {
-                    format!("Wireless Mouse ({})", key)
+                    "Wireless Mouse".to_string()
                 } else {
                     prod
                 };
-                let short_label = make_short_label(&product_name, &key);
+                let short_label = make_short_label(&product_name);
 
                 devices.push(DetectedDevice {
                     key,
@@ -198,28 +198,92 @@ pub fn enumerate_devices() -> Vec<DetectedDevice> {
         SetupDiDestroyDeviceInfoList(set);
     }
 
-    // Prefer 8K dongle first, then deterministic key order
+    // Prefer 8K dongle first, then other dongles, then wired/direct mice, deterministic key tie-break
     devices.sort_by(|a, b| {
-        let a8 = a.product_name.to_ascii_lowercase().contains("8k");
-        let b8 = b.product_name.to_ascii_lowercase().contains("8k");
-        b8.cmp(&a8).then_with(|| a.key.cmp(&b.key))
+        let rank = |d: &DetectedDevice| -> u8 {
+            let low = d.product_name.to_ascii_lowercase();
+            if low.contains("8k") && !low.contains("wired") {
+                0
+            } else if low.contains("4k") || low.contains("2k") || low.contains("1k") || low.contains("dongle") || low.contains("receiver") {
+                1
+            } else {
+                2
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key))
     });
+
+    // Ensure every device button has a unique readable label (never raw hex VID:PID)
+    let labels: Vec<String> = devices.iter().map(|d| d.short_label.clone()).collect();
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for (i, d) in devices.iter_mut().enumerate() {
+        let total = labels.iter().filter(|l| l.eq_ignore_ascii_case(&labels[i])).count();
+        if total > 1 {
+            let entry = if let Some(e) = seen.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&labels[i])) {
+                e.1 += 1;
+                e.1
+            } else {
+                seen.push((labels[i].clone(), 1));
+                1
+            };
+            d.short_label = format!("{} {}", d.short_label, entry);
+        }
+    }
 
     devices
 }
 
-fn make_short_label(product: &str, key: &str) -> String {
+fn make_short_label(product: &str) -> String {
     let low = product.to_ascii_lowercase();
+    if low.contains("wired") {
+        return "Wired".to_string();
+    }
     if low.contains("8k") {
-        "8K Dongle".to_string()
-    } else if low.contains("1k") {
-        "1K Dongle".to_string()
-    } else if low.contains("wired") || low.contains("usb") {
-        "Wired".to_string()
-    } else if product.len() <= 12 {
-        product.to_string()
+        return "8K Dongle".to_string();
+    }
+    if low.contains("4k") {
+        return "4K Dongle".to_string();
+    }
+    if low.contains("2k") {
+        return "2K Dongle".to_string();
+    }
+    if low.contains("1k") {
+        return "1K Dongle".to_string();
+    }
+    if low.contains("usb") {
+        return "Wired".to_string();
+    }
+    if low.contains("dongle") || low.contains("receiver") || low.contains("2.4g") {
+        return "Wireless".to_string();
+    }
+
+    // Strip generic filler words and any parenthesized hardware IDs
+    let cleaned = product
+        .split('(')
+        .next()
+        .unwrap_or(product)
+        .trim();
+    let meaningful: Vec<&str> = cleaned
+        .split_whitespace()
+        .filter(|w| {
+            let wl = w.to_ascii_lowercase();
+            wl != "wireless" && wl != "gaming" && wl != "mouse"
+        })
+        .collect();
+
+    let candidate = if meaningful.is_empty() {
+        "Mouse".to_string()
+    } else if cleaned.chars().count() <= 12 {
+        cleaned.to_string()
     } else {
-        key.to_string()
+        meaningful.join(" ")
+    };
+
+    if candidate.chars().count() <= 12 {
+        candidate
+    } else {
+        let truncated: String = candidate.chars().take(11).collect();
+        format!("{}…", truncated.trim_end())
     }
 }
 

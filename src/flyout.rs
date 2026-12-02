@@ -522,7 +522,7 @@ impl FlyoutState {
             .map(|r| r.product_name.as_str())
             .or_else(|| self.devices.first().map(|d| d.product_name.as_str()))
             .unwrap_or("Wireless Mouse");
-        let is_1k_dongle = prod_name.to_ascii_lowercase().contains("1k");
+        let is_1k_dongle = prod_name.to_ascii_lowercase().contains("1k") || (hz > 0 && hz < 1000);
 
         let emblem_x = ix + 14.0 * s;
         let emblem_y = hero_y + 12.0 * s;
@@ -963,7 +963,7 @@ impl FlyoutState {
             FlyoutAction::SelectDevice(0),
             self.settings.preferred_device.is_empty(),
         )];
-        for (i, d) in self.devices.iter().take(2).enumerate() {
+        for (i, d) in self.devices.iter().take(3).enumerate() {
             dev_items.push((
                 d.short_label.clone(),
                 FlyoutAction::SelectDevice(i + 1),
@@ -1428,6 +1428,12 @@ impl FlyoutState {
                 canvas.fill_rounded_rect(ox, oy, item_w, oh, 7.5 * s, hov_bg);
             }
 
+            let long_labels = items.iter().any(|(l, _, _)| l.chars().count() > 5);
+            let font_sz = if items.len() >= 4 && long_labels {
+                10.6 * s
+            } else {
+                11.8 * s
+            };
             canvas.draw_text(
                 label,
                 ox,
@@ -1439,7 +1445,7 @@ impl FlyoutState {
                 } else {
                     "Segoe UI"
                 },
-                11.8 * s,
+                font_sz,
                 false,
                 if *selected { fg } else { muted },
                 1,

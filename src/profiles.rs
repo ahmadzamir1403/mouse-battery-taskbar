@@ -1,5 +1,6 @@
 //! Physical mouse profiles. Each connection represents one HID endpoint.
 use crate::{
+    charging::Charging,
     hid_mouse::{BatteryReading, DetectedDevice},
     history::{BatteryHistory, HistoryPoint},
     logger::log_line,
@@ -12,6 +13,7 @@ pub struct MouseProfile {
     pub name: String,
     pub connections: Vec<String>,
     pub history: BatteryHistory,
+    pub charge: Charging,
     pub alerts: bool,
     pub threshold: i32,
     pub warned_low: bool,
@@ -65,11 +67,22 @@ impl MouseProfile {
     pub fn observe(&mut self, r: &mut BatteryReading) {
         let now = r.updated_epoch;
         let raw = r.raw_percent;
-        let mut pct = raw;
+        let tracking = self.charge.settling() || self.charge.anchored();
+        let mut pct = self.charge.compensate(
+            self.last,
+            HistoryPoint {
+                epoch: now,
+                pct: raw,
+                charging: r.charging,
+            },
+            false,
+        );
         let prior = self
             .last
             .filter(|p| now >= p.epoch && now - p.epoch <= 360 && p.charging == r.charging);
-        if let Some(p) = prior {
+        if tracking || self.charge.anchored() {
+            self.pause();
+        } else if let Some(p) = prior {
             let delta = raw - p.pct;
             let unusual = delta.abs() > 5 || (if r.charging { delta < 0 } else { delta > 0 });
             if unusual && p.pct != 100 && (r.charging || raw > self.threshold) {
@@ -98,7 +111,7 @@ impl MouseProfile {
             self.dpi = r.dpi;
         }
         self.mv = r.voltage_mv;
-        if r.charging || r.polling_hz == 0 {
+        if r.charging || self.charge.settling() || r.polling_hz == 0 {
             self.baseline = None;
         } else if self.pending.is_none() {
             let (start, base, hz) = *self.baseline.get_or_insert((now, pct, self.hz));
@@ -124,6 +137,23 @@ impl MouseProfile {
             charging: r.charging,
         });
         self.history.record(now, pct, r.charging);
+    }
+
+    // v2.2.0 stored USB percentages directly. Replay only this profile's
+    // samples, including any in-progress session, once before the first poll.
+    fn upgrade_charge_history(&mut self) {
+        let mut prev = None;
+        for point in &mut self.history.points {
+            point.pct = self.charge.compensate(prev, *point, true);
+            prev = Some(*point);
+        }
+        if let Some(last) = self.last.as_mut() {
+            if let Some(v) = prev.filter(|p| p.epoch == last.epoch && p.charging == last.charging) {
+                last.pct = v.pct;
+            } else {
+                last.pct = self.charge.compensate(prev, *last, true);
+            }
+        }
     }
 }
 
@@ -287,11 +317,39 @@ impl ProfileStore {
             self.add(&d.product_name, key, defaults)
         };
         if self.mice[src].connections.is_empty() {
-            let old = self.mice.remove(src);
+            let mut old = self.mice.remove(src);
             if src < dest {
                 dest -= 1;
             }
             let p = &mut self.mice[dest];
+            // A first-time cable can initially appear as a standalone device.
+            // When explicitly linked, use the destination's recent wireless
+            // reading to correct that session, without replaying old estimates.
+            if let (Some(before), Some(after)) = (p.last, old.last) {
+                if !before.charging
+                    && after.charging
+                    && !old.charge.anchored()
+                    && after.epoch > before.epoch
+                {
+                    let mut prev = before;
+                    old.charge.merge_rate(p.charge);
+                    for point in old
+                        .history
+                        .points
+                        .iter_mut()
+                        .filter(|v| v.epoch > before.epoch)
+                    {
+                        point.pct = old.charge.compensate(Some(prev), *point, false);
+                        prev = *point;
+                    }
+                    let pct = if after.epoch == prev.epoch {
+                        prev.pct
+                    } else {
+                        old.charge.compensate(Some(prev), after, false)
+                    };
+                    old.last = Some(HistoryPoint { pct, ..after });
+                }
+            }
             p.history.points.extend(old.history.points);
             p.history.points.sort_by_key(|x| x.epoch);
             p.history.points.dedup();
@@ -299,6 +357,8 @@ impl ProfileStore {
             p.last_full = p.last_full.max(old.last_full);
             if old.last.map(|x| x.epoch) > p.last.map(|x| x.epoch) {
                 p.last = old.last;
+                old.charge.merge_rate(p.charge);
+                p.charge = old.charge;
                 p.mv = old.mv;
                 p.hz = old.hz;
                 p.dpi = old.dpi;
@@ -317,12 +377,20 @@ impl ProfileStore {
         let mut store = Self::default();
         if let Ok(data) = fs::read_to_string(dir.join("profiles.cfg")) {
             store.decode(&data, defaults, now);
+            if !data.lines().any(|line| line.starts_with("Charge=")) {
+                for p in &mut store.mice {
+                    p.upgrade_charge_history();
+                }
+            }
         } else {
             // Optional local pairings for receivers without a shared serial number.
             if let Ok(data) = fs::read_to_string(dir.join("pairings.cfg")) {
                 store.decode(&data, defaults, now);
             }
             store.migrate(dir, defaults, now);
+            for p in &mut store.mice {
+                p.upgrade_charge_history();
+            }
         }
         if store.mice.is_empty() {
             store
@@ -351,6 +419,7 @@ impl ProfileStore {
                     };
                     match key {
                         "Connection" => p.connections.push(value.to_string()),
+                        "Charge" => p.charge = Charging::decode(value, now),
                         "Alerts" => p.alerts = value.parse().unwrap_or(p.alerts),
                         "Threshold" => {
                             p.threshold = value
@@ -406,6 +475,7 @@ impl ProfileStore {
             }
             let _=writeln!(data,"Alerts={}\nThreshold={}\nDpi={}\nHz={}\nMv={}\nFull={}\nNotified={}\nLow={}\nCritical={}",
                 p.alerts,p.threshold,p.dpi,p.hz,p.mv,p.last_full,p.notified_full_100,p.warned_low,p.warned_crit_10);
+            let _ = writeln!(data, "Charge={}", p.charge.encode());
             for (hz, rate) in &p.rates {
                 let _ = writeln!(data, "Rate={hz},{rate}");
             }
@@ -592,24 +662,22 @@ mod tests {
         let cfg = AppSettings::default();
         let mut db = ProfileStore::default();
         db.decode("Mouse=First\nConnection=0001:0001\nConnection=0001:0002\nConnection=0001:0003\nMouse=Second\nConnection=0001:0004\n",&cfg,1000);
-        for (i, (key, pct, chg)) in [
-            ("0001:0001#a", 95, false),
-            ("0001:0002#b", 95, false),
-            ("0001:0003#c", 100, true),
-            ("0001:0004#d", 75, true),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (t, key, pct, chg, expected) in [
+            (100, "0001:0001#a", 95, false, 95),
+            (101, "0001:0002#b", 95, false, 95),
+            (102, "0001:0003#c", 100, true, 95),
+            (162, "0001:0003#c", 100, true, 100),
+            (163, "0001:0004#d", 75, true, 75),
+        ] {
             let d = device(key);
             let id = db.resolve(&d, std::slice::from_ref(&d), &cfg);
-            assert_eq!(id, usize::from(i == 3));
+            assert_eq!(id, usize::from(t == 163));
             db.select(id);
-            let mut r = sample(100 + i as u64, pct, chg);
+            let mut r = sample(t, pct, chg);
             db.current_mut().observe(&mut r);
-            assert_eq!(r.percent, pct);
+            assert_eq!(r.percent, expected);
         }
-        assert_eq!(db.mice[0].last_full, 102);
+        assert_eq!(db.mice[0].last_full, 162);
         assert_eq!(db.current().last_full, 0);
         assert_eq!(db.current().history.points.len(), 1);
         assert_eq!(db.current().history.points[0].pct, 75);
@@ -646,19 +714,128 @@ mod tests {
             (4, 85, false, 75),
             (5, 85, false, 85),
             (6, 10, false, 10),
-            (7, 55, true, 55),
-            (8, 95, true, 55),
-            (9, 95, true, 95),
-            (10, 100, true, 100),
-            (11, 100, true, 100),
-            (12, 80, false, 80),
+            (7, 55, true, 10),
+            (8, 95, true, 10),
+            (9, 95, true, 10),
+            (10, 100, true, 10),
+            (11, 100, true, 10),
+            (12, 80, false, 10),
             (600, 95, false, 95),
         ] {
             let mut r = sample(t, raw, chg);
             p.observe(&mut r);
             assert_eq!(r.percent, expected, "sample {t}");
         }
-        assert_eq!(p.last_full, 10);
+        assert_eq!(p.last_full, 0);
+    }
+
+    #[test]
+    fn usb_ramp_survives_restart_and_profile_switch() {
+        let cfg = AppSettings::default();
+        let mut db = ProfileStore::default();
+        db.add("Mouse A", "0001:0001#a".into(), &cfg);
+        db.add("Mouse B", "0001:0001#b".into(), &cfg);
+        for (time, raw, mv, expected) in [
+            (100, 75, 4163, 75),
+            (132, 85, 4222, 75),
+            (138, 90, 4253, 75),
+            (169, 95, 4263, 75),
+            (199, 95, 4285, 76),
+            (230, 95, 4285, 77),
+        ] {
+            let mut r = sample(time, raw, time > 100);
+            r.voltage_mv = mv;
+            db.current_mut().observe(&mut r);
+            assert_eq!((r.raw_percent, r.percent), (raw, expected));
+            assert_eq!(db.current().history.points.last().unwrap().pct, expected);
+            let mut restored = ProfileStore::default();
+            restored.decode(&db.encode(), &cfg, time);
+            db = restored;
+            db.select(1);
+            db.current_mut().observe(&mut sample(time, 30, false));
+            db.select(0);
+        }
+        assert_eq!(db.current().cached().unwrap().percent, 77);
+        assert_eq!(db.mice[1].last.unwrap().pct, 30);
+    }
+
+    #[test]
+    fn learns_from_settled_unplug_and_does_not_share_rates() {
+        let cfg = AppSettings::default();
+        let mut p = MouseProfile::new("Fast", &cfg);
+        for (time, raw, charging, expected) in [
+            (1, 50, false, 50),
+            (10, 80, true, 50),
+            (310, 95, true, 56),
+            (609, 95, true, 62),
+            (610, 90, false, 62),
+            (730, 70, false, 70),
+            (740, 95, true, 70),
+            (800, 95, true, 72),
+        ] {
+            let mut r = sample(time, raw, charging);
+            r.voltage_mv = 0;
+            p.observe(&mut r);
+            assert_eq!(r.percent, expected, "time {time}");
+        }
+        assert_eq!(p.charge.seconds_per_point(), 30);
+        assert_eq!(
+            MouseProfile::new("Other", &cfg).charge.seconds_per_point(),
+            47
+        );
+        assert_eq!(
+            Charging::decode(&p.charge.encode(), 801).seconds_per_point(),
+            30
+        );
+    }
+
+    #[test]
+    fn stale_baseline_and_firmware_plateau() {
+        let mut p = MouseProfile::new("Mouse", &AppSettings::default());
+        p.observe(&mut sample(1, 10, false));
+        p.observe(&mut sample(5000, 70, true));
+        assert_eq!(p.last.unwrap().pct, 70);
+        assert!(!p.charge.anchored());
+        p.observe(&mut sample(5020, 60, false));
+        for i in 0..12 {
+            let mut r = sample(5100 + i * 300, 65, true);
+            p.observe(&mut r);
+            assert!(r.percent <= 65);
+        }
+        assert_eq!(p.last.unwrap().pct, 65);
+        assert_eq!(p.last_full, 0);
+    }
+
+    #[test]
+    fn upgrade_mid_charge_repairs_graph_once() {
+        let mut db = ProfileStore::default();
+        let cfg = AppSettings::default();
+        db.decode("Mouse=Mouse\nConnection=0001:0001\nLast=710,95,1\nPoint=100,75,0\nPoint=670,85,1\nPoint=676,90,1\nPoint=707,95,1\n",&cfg,710);
+        db.current_mut().upgrade_charge_history();
+        assert!(db.current().history.points.iter().all(|p| p.pct == 75));
+        assert_eq!(db.current().last.unwrap().pct, 75);
+        db.current_mut().observe(&mut sample(720, 95, true));
+        assert_eq!(db.current().last.unwrap().pct, 76);
+    }
+
+    #[test]
+    fn confirm_full_only_once_and_ignore_transient_full() {
+        let mut p = MouseProfile::new("Mouse", &AppSettings::default());
+        for (t, raw, expected) in [
+            (1, 80, 80),
+            (5, 100, 80),
+            (35, 95, 80),
+            (335, 95, 87),
+            (635, 100, 93),
+            (666, 100, 100),
+            (697, 100, 100),
+        ] {
+            let mut r = sample(t, raw, t > 1);
+            p.observe(&mut r);
+            assert_eq!(r.percent, expected);
+        }
+        assert_eq!(p.last_full, 666);
+        assert_eq!(p.charge.seconds_per_point(), 31);
     }
 
     #[test]
@@ -691,6 +868,25 @@ mod tests {
         assert_eq!(other.mice[0].rates[&2000], 10.0);
         assert_eq!(db.mice[0].history.points, other.mice[0].history.points);
         assert!(other.mice[0].history.last_24h(100000).is_empty());
+    }
+
+    #[test]
+    fn first_cable_link_reuses_recent_wireless_baseline() {
+        let cfg = AppSettings::default();
+        let mut db = ProfileStore::default();
+        let wireless = device("0001:0001#a");
+        let wired = device("0001:0002#b");
+        let devices = [wireless.clone(), wired.clone()];
+        let now = crate::hid_mouse::now_epoch_secs();
+        db.resolve(&wireless, &devices, &cfg);
+        db.current_mut().observe(&mut sample(now - 40, 75, false));
+        db.resolve(&wired, &devices, &cfg);
+        db.select(1);
+        db.current_mut().observe(&mut sample(now, 95, true));
+        db.move_connection(&wired, Some(0), &cfg);
+        assert!(db.current().charge.anchored());
+        assert_eq!(db.current().cached().unwrap().percent, 75);
+        assert_eq!(db.current().history.points.last().unwrap().pct, 75);
     }
 
     #[test]

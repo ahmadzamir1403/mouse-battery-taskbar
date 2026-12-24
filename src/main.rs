@@ -12,6 +12,7 @@
 
 #![windows_subsystem = "windows"]
 
+mod charging;
 mod flyout;
 mod gfx;
 mod hid_mouse;
@@ -501,10 +502,21 @@ impl AppState {
                     "Ready to unplug".to_string(),
                 );
             }
-            let mins = (((100 - r.percent) as f32 * 0.78).round() as i32).max(4);
+            let charge = &self.profiles.current().charge;
+            if !charge.anchored() {
+                return ("Charging via USB".into(), "Device reading".into());
+            }
+            let mins = (((100 - r.percent) as u64 * charge.seconds_per_point()).div_ceil(60)
+                as i32)
+                .max(1);
             return (
                 format!("Est. {} to full", format_duration_mins(mins)),
-                "Charging via USB".to_string(),
+                if r.raw_percent != r.percent {
+                    "Estimated charge"
+                } else {
+                    "Charging via USB"
+                }
+                .to_string(),
             );
         }
 

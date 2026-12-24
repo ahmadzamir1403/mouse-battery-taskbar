@@ -59,6 +59,10 @@ Use **Auto** when connecting a new mouse. A successful battery reading creates a
 
 If a cable or spare receiver appears separately, select that connection while it's online. Right-click the tray icon and choose **Connection → Link to** the saved mouse. Linking a standalone profile combines its graph with the saved history. **Use separate profile** starts a fresh graph for that connection.
 
+### Charging estimates
+
+Plugging in can make the percentage reported by a mouse jump. With a recent wireless reading from the same profile, the app limits that jump using elapsed time and learns the mouse's charging pace from longer sessions. The tray and graph use this estimate. Without a recent baseline, the popup shows **Device reading**. The troubleshooting log keeps both values.
+
 The app supports compatible 17-byte vendor HID battery reports from USB vendors `373B` and `3554`. Battery steps depend on the firmware. A receiver without a unique serial can appear as a new connection after a USB port change. Mice that look identical to Windows through a single receiver cannot be distinguished.
 
 ### How to Update

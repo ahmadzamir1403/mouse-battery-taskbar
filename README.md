@@ -1,95 +1,53 @@
 <div align="center">
 
-<img src="assets/app_icon.png" alt="MouseBatteryTaskbar Icon" width="96" height="96" />
+<img src="assets/app_icon.png" alt="" width="80" height="80" />
 
-# MouseBatteryTaskbar
+# Mouse Battery Taskbar
 
-**A tiny, lightweight taskbar battery indicator and quick-control menu for wireless gaming mice.**
+See your wireless mouse’s battery percentage next to the Windows clock.<br />
+Click it to see how much time you have left and when to plug in.
 
-[![Download Latest](https://img.shields.io/github/v/release/ahmadzamir1403/mouse-battery-taskbar?label=Download&color=10b981&style=flat-square)](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest)
-[![Memory](https://img.shields.io/badge/Memory-~3%20MB-10b981?style=flat-square)](#)
-[![License: MIT](https://img.shields.io/badge/License-MIT-3b82f6?style=flat-square)](LICENSE)
+**[Download for Windows](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest/download/MouseBatteryTaskbar.exe)** · [What’s new](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest)
 
-[Download Latest Version](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest) · [How to Use](#how-to-use) · [Features](#features)
-
-</div>
-
----
-
-## Preview
-
-<div align="center">
-
-<img src="assets/preview_tray.png" alt="Taskbar Icon States" width="680" />
-
-<br/><br/>
-
-<img src="assets/preview_flyout.png" alt="MouseBatteryTaskbar Menu" width="380" />
+<img src="assets/preview_flyout.png" alt="A mouse at 75% with 5 to 7 hours left, a 24-hour battery graph, and alerts set for 20% and 100%" width="360" />
 
 </div>
 
----
+## Get started
 
-## Features
+1. Save **MouseBatteryTaskbar.exe** to your Desktop and double-click it. There’s nothing to install.
+2. Turn on your mouse and connect its receiver. Click the battery icon next to the clock. If it’s hidden, click the **^** arrow and drag the icon onto the taskbar.
+3. Under **Mouse**, choose when to get a low battery warning. Under **Settings**, turn on **Battery alerts** to get a reminder when the battery is low or fully charged.
 
-- **Live battery in your taskbar** — Clear to read, even on a transparent taskbar.
-- **Charging indicator** — Green border and lightning bolt while plugged in.
-- **Time left & 24h graph** — Each mouse has its own graph and learns its drain rate at each polling speed.
-- **DPI & polling rate** — Switch presets, set custom DPI, and pick `1K–8K` polling.
-- **Low & full alerts** — Notifies you when battery runs low or hits `100%`.
-- **Auto-switches mice** — Auto follows supported mice as they come online. Select a saved mouse to see its last reading.
-- **Tiny & game-friendly** — Uses ~3 MB of memory with no overlays over your games.
-- **Update alerts** — Lets you know inside the menu when a new version is out.
+You can also choose a number or a battery icon, change mouse sensitivity, and turn on **Start with Windows**.
 
----
+## What the numbers mean
 
-## How to Use
+| What you see | What it means |
+| --- | --- |
+| **Learning** | Keep using your mouse as usual. The app needs more readings before it can estimate the time left. |
+| **5–7h left** | Expect about 5 to 7 hours of active use. The app skips long breaks when you aren’t using the mouse. |
+| **~6h left** | Recent estimates have been consistent enough to show one number. |
+| **~91%** | The **~** means “about.” The app is estimating the charge while the mouse’s reading catches up. |
+| **Battery settling** | The app is checking the battery for a few minutes after you unplug it. |
+| **Finishing...** | Charging is taking a little longer than expected. The mouse hasn’t reported a full charge yet. |
 
-1. Download **`MouseBatteryTaskbar.exe`** from the [Releases](https://github.com/ahmadzamir1403/mouse-battery-taskbar/releases/latest) page.
-2. Put it anywhere you like (such as your Desktop) and double-click to run — no installer needed.
-3. **First time:** If Windows hides the icon inside the `^` arrow on your taskbar, click `^` and drag the icon out onto the taskbar once so it stays visible.
+Each mouse gets its own 24-hour graph. The app learns from everyday use. You don’t need to drain the battery to teach the app. Your battery history stays on your PC.
 
-- **Left-click** the taskbar icon to open the battery & settings popup.
-- **Right-click** the icon for quick actions, checking for updates, or opening the troubleshooting log.
-- Turn on **Start with Windows** in the popup so it runs automatically when you turn on your PC.
+## Will it work with my mouse?
 
-### Mouse profiles
+The **ATK X1 PRO** and **ATK A9 Air** have been tested. Other wireless mice may work too. Choose **Auto** and click **Refresh** while your mouse is awake. If a percentage appears, the app can read your battery.
 
-Use **Auto** when connecting a new mouse. A successful battery reading creates a profile. The **Mouse** tab has DPI, polling and the low battery threshold. **Settings** has the selected mouse's alerts, plus taskbar appearance and Windows startup for the whole app.
+### Using more than one mouse
 
-If a cable or spare receiver appears separately, select that connection while it's online. Right-click the tray icon and choose **Connection → Link to** the saved mouse. Linking a standalone profile combines its graph with the saved history. **Use separate profile** starts a fresh graph for that connection.
+Leave **Auto** selected to follow mice as they connect. Click a mouse’s name to see its last reading and graph.
 
-### Battery estimates
+If one mouse appears twice after you plug in a cable or switch receivers, select the new entry while it’s connected. Right-click the taskbar icon, open **Connection**, and choose **Link to** followed by the mouse’s name. Choose **Use separate profile** to give that connection its own graph again.
 
-- **Charging** learns a separate speed below and above 90% for each mouse. A time range needs three consistent full charges from similar starting levels. **Finishing...** means the predicted time has just passed.
-- **Estimated percentage** appears with a tilde, such as **~91%**, in the popup and tooltip. A frozen USB reading can be exceeded only after five comparable predictions average at most three percentage points of error. Mice reporting voltage must also show a rise of more than 20 mV. Estimates stop at 99%.
-- **Battery settling** waits two minutes after unplugging, then checks for three stable readings spanning at least one minute. An online receiver can finish this check in the background for up to ten minutes. A first 100% reading after unplugging cannot establish when charging finished.
-- **Time left** estimates active use at the current polling rate. The app learns ten battery-level bands and skips long gaps. If the battery level holds during sleep, the measured time before sleep still counts.
-- **Learning** means there is too little reliable information. Ranges reflect observed variation. A single time estimate needs at least five predictions averaging at most 10% relative error. For discharge, the app tests 15-point drops and requires coverage of at least half the remaining battery range.
+If Windows sees two mice on a shared receiver as the same device, the app can’t tell them apart.
 
-The tray, popup, alerts and 24-hour graph share one percentage. The app learns locally from normal use. Upgrading replays up to 30 days of identifiable local readings once. Battery percentages are estimates based on mouse telemetry.
+## Update the app
 
-### Compatibility
+Right-click the taskbar icon and choose **Check for Updates**. Download the new **MouseBatteryTaskbar.exe**, click **Quit** in the old app, then replace the old file and open the new one. Your settings and graphs carry over.
 
-The app supports compatible 17-byte vendor HID battery reports from USB vendors `373B` and `3554`. Battery steps depend on the firmware. A receiver without a unique serial can appear as a new connection after a USB port change. Mice that look identical to Windows through a single receiver cannot be distinguished.
-
-### How to Update
-When a new version comes out, an **Update available** button will appear in the popup. Click it to download the new `MouseBatteryTaskbar.exe`, replace your old file, and double-click it — your profiles stay on this PC. On the first upgrade from 2.1, the app recovers graph points it can match to device logs and leaves the original settings and history files intact.
-
----
-
-<details>
-<summary><strong>For developers: Building from source</strong></summary>
-
-Requires Rust on Windows (`x86_64-pc-windows-gnu` or `x86_64-pc-windows-msvc`). No external crates are required:
-
-```powershell
-cargo build --release
-```
-
-The executable will be created at `target\release\MouseBatteryTaskbar.exe`.
-
-</details>
-
-## License
-MIT
+[License](LICENSE) · [Build the app yourself](BUILD.md)

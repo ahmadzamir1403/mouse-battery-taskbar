@@ -22,7 +22,8 @@ pub struct DetectedDevice {
 pub struct BatteryReading {
     pub device_key: String,
     pub product_name: String,
-    pub percent: i32,     // Filtered firmware level
+    pub percent: i32, // Filtered firmware level
+    pub estimated: bool,
     pub raw_percent: i32, // Raw firmware % directly from mouse
     pub charging: bool,
     pub voltage_mv: i32,
@@ -282,6 +283,19 @@ pub fn check_dongle_online(dev: &DetectedDevice) -> Option<bool> {
 }
 
 pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryReading> {
+    read_device(dev, timeout_ms, false)
+}
+
+/// Background checks may only contact an already-online receiver.
+pub fn query_online(dev: &DetectedDevice) -> Option<BatteryReading> {
+    read_device(dev, 700, true)
+}
+
+fn read_device(
+    dev: &DetectedDevice,
+    timeout_ms: u32,
+    require_online: bool,
+) -> Option<BatteryReading> {
     unsafe {
         let handle = CreateFileW(
             dev.path.as_ptr(),
@@ -309,6 +323,10 @@ pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryRead
             }
         }
 
+        if require_online && !dongle_online {
+            CloseHandle(handle);
+            return None;
+        }
         let bat_timeout = if dongle_online {
             timeout_ms
         } else {
@@ -354,6 +372,7 @@ pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryRead
             product_name: dev.product_name.clone(),
             percent: pct,
             raw_percent: pct,
+            estimated: false,
             charging,
             voltage_mv: mv,
             polling_hz,

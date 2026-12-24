@@ -14,7 +14,7 @@ const LANG_EN_US: u32 = 0x0409;
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.3.0.0" processorArchitecture="amd64" name="MouseBatteryTaskbar" type="win32"/>
+  <assemblyIdentity version="2.4.0.0" processorArchitecture="amd64" name="MouseBatteryTaskbar" type="win32"/>
   <description>Wireless Mouse Battery Taskbar Indicator</description>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
@@ -67,7 +67,10 @@ fn pad4(v: &mut Vec<u8>) {
 fn parse_ico(ico: &[u8]) -> (Vec<ResItem>, Vec<u8>) {
     assert!(ico.len() >= 6, "Invalid ICO file");
     let count = read_u16(ico, 4) as usize;
-    assert!(count > 0 && ico.len() >= 6 + count * 16, "Truncated ICO header");
+    assert!(
+        count > 0 && ico.len() >= 6 + count * 16,
+        "Truncated ICO header"
+    );
 
     let mut icons = Vec::with_capacity(count);
     let mut grp = Vec::with_capacity(6 + count * 14);

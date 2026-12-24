@@ -72,6 +72,8 @@ struct PollPacket {
     devices: Vec<DetectedDevice>,
     live: Option<BatteryReading>,
     discovered: Vec<BatteryReading>,
+    background: Vec<BatteryReading>,
+    foreground_poll: bool,
 }
 
 struct UpdateCheckPacket {
@@ -209,6 +211,7 @@ fn main() {
         thread::spawn(move || {
             let mut last_success = Instant::now() - Duration::from_secs(600);
             let mut last_online_check = Instant::now() - Duration::from_secs(30);
+            let mut last_background = Instant::now() - Duration::from_secs(30);
             let mut prev_idle = 0.0f64;
             let mut has_live = false;
             let mut last_pct: i32 = -1;
@@ -234,7 +237,7 @@ fn main() {
                 let just_woke = prev_idle > 20.0 && idle < 4.0;
                 prev_idle = idle;
 
-                let optimal_interval_secs = if last_charging || routing.settling {
+                let optimal_interval_secs = if last_charging {
                     30.0
                 } else if (0..=20).contains(&last_pct) {
                     60.0
@@ -284,12 +287,16 @@ fn main() {
                     || (active_user && elapsed >= optimal_interval_secs)
                     || (last_charging && elapsed >= 30.0);
 
-                if should_poll {
+                let now = now_epoch_secs();
+                let settle_due = last_background.elapsed().as_secs() >= 30
+                    && routing.settling.iter().any(|&(_, end)| now <= end);
+                if should_poll || settle_due {
                     let devices = enumerate_devices();
                     let mut live = None;
                     let mut discovered = Vec::new();
+                    let mut background = Vec::new();
 
-                    {
+                    if should_poll {
                         let mut order: Vec<usize> = Vec::with_capacity(devices.len());
                         if let Some(ref nk) = newly_online_key {
                             if let Some(pos) = devices.iter().position(|d| &d.key == nk) {
@@ -343,28 +350,58 @@ fn main() {
                         }
                     }
 
-                    previous_devices = devices.iter().map(|d| d.key.clone()).collect();
-                    if let Some(ref r) = live {
-                        last_success = Instant::now();
-                        has_live = true;
-                        last_pct = r.percent;
-                        last_charging = r.charging;
-                        active_key = r.device_key.clone();
-                        if !prev_online_keys.contains(&active_key) {
-                            prev_online_keys.push(active_key.clone());
+                    if settle_due {
+                        last_background = Instant::now();
+                        for &(idx, end) in &routing.settling {
+                            if now > end {
+                                continue;
+                            }
+                            let already_polled = live.iter().chain(&discovered).any(|r| {
+                                devices.iter().any(|d| {
+                                    d.key == r.device_key && routing.owner(d, &devices) == Some(idx)
+                                })
+                            });
+                            if already_polled {
+                                continue;
+                            }
+                            for dev in devices
+                                .iter()
+                                .filter(|d| routing.owner(d, &devices) == Some(idx))
+                            {
+                                if let Some(sample) = hid_mouse::query_online(dev) {
+                                    background.push(sample);
+                                    break;
+                                }
+                            }
                         }
-                    } else {
-                        has_live = false;
-                        last_charging = false;
                     }
-
-                    *pending_poll.lock().unwrap() = Some(PollPacket {
-                        devices,
-                        live,
-                        discovered,
-                        routes: routing,
-                    });
-                    PostMessageW(hwnd_raw as HWND, WM_POLL_RESULT, 0, 0);
+                    if should_poll {
+                        previous_devices = devices.iter().map(|d| d.key.clone()).collect();
+                        if let Some(ref r) = live {
+                            last_success = Instant::now();
+                            has_live = true;
+                            last_pct = r.percent;
+                            last_charging = r.charging;
+                            active_key = r.device_key.clone();
+                            if !prev_online_keys.contains(&active_key) {
+                                prev_online_keys.push(active_key.clone());
+                            }
+                        } else {
+                            has_live = false;
+                            last_charging = false;
+                        }
+                    }
+                    if should_poll || !background.is_empty() {
+                        *pending_poll.lock().unwrap() = Some(PollPacket {
+                            foreground_poll: should_poll,
+                            background,
+                            devices,
+                            live,
+                            discovered,
+                            routes: routing,
+                        });
+                        PostMessageW(hwnd_raw as HWND, WM_POLL_RESULT, 0, 0);
+                    }
                 }
 
                 for _ in 0..10 {
@@ -503,13 +540,7 @@ impl AppState {
                 );
             }
             let charge = &self.profiles.current().charge;
-            let primary = match charge.seconds_left(now_epoch_secs()) {
-                Some(seconds) => format!(
-                    "Est. {} to full",
-                    format_duration_mins(seconds.div_ceil(60) as i32)
-                ),
-                None => "Calculating...".to_string(),
-            };
+            let primary = forecast_label(charge.forecast(now_epoch_secs()), true);
             let label = if !charge.anchored() {
                 "Device reading"
             } else if r.raw_percent != r.percent {
@@ -521,31 +552,17 @@ impl AppState {
         }
 
         let profile = self.profiles.current();
-        let rate = profile
-            .rates
-            .get(&r.polling_hz)
-            .and_then(|samples| samples.rate());
-        let primary = match rate {
-            Some(rate) if !profile.charge.settling() => {
-                let mins = r.percent as f64 * 60.0 / rate;
-                let step = if mins >= 180.0 {
-                    15.0
-                } else if mins >= 30.0 {
-                    5.0
-                } else {
-                    1.0
-                };
-                format!(
-                    "Est. {} left",
-                    format_duration_mins(((mins / step).round() * step) as i32)
-                )
-            }
-            _ => "Calculating...".to_string(),
-        };
+        let samples = profile.rates.get(&r.polling_hz);
+        if profile.charge.settling() {
+            return ("Battery settling".into(), String::new());
+        }
+        let primary = forecast_label(
+            samples.map_or(history::Forecast::Learning, |s| s.forecast(r.percent)),
+            false,
+        );
+        let rate = samples.and_then(|samples| samples.rate());
         let now = now_epoch_secs();
-        let secondary = if profile.charge.settling() {
-            "Battery settling".to_string()
-        } else if profile.last_full > 0 && now.saturating_sub(profile.last_full) > 60 {
+        let secondary = if profile.last_full > 0 && now.saturating_sub(profile.last_full) > 60 {
             format!(
                 "Since full: {}",
                 format_duration_mins(((now - profile.last_full) / 60) as i32)
@@ -568,17 +585,17 @@ impl AppState {
                     &r.product_name
                 };
                 let (est, _) = self.compute_estimate();
-                let est_short = est.strip_prefix("Est. ").unwrap_or(&est);
+                let pct = format!("{}{}", if r.estimated { "~" } else { "" }, r.percent);
                 return if r.voltage_mv > 0 {
                     format!(
                         "{}: {}% • {} ({:.2}V)",
                         name,
-                        r.percent,
-                        est_short,
+                        pct,
+                        est,
                         r.voltage_mv as f64 / 1000.0
                     )
                 } else {
-                    format!("{}: {}% • {}", name, r.percent, est_short)
+                    format!("{}: {}% • {}", name, pct, est)
                 };
             }
         }
@@ -773,10 +790,11 @@ impl AppState {
         }
 
         let (est, _) = self.compute_estimate();
-        let remaining = est
-            .strip_prefix("Est. ")
-            .map(|v| format!(" ({v})"))
-            .unwrap_or_default();
+        let remaining = if est.ends_with(" left") {
+            format!(" ({est})")
+        } else {
+            String::new()
+        };
 
         if live.percent <= 10 && !self.profiles.current().warned_crit_10 {
             self.profiles.current_mut().warned_crit_10 = true;
@@ -834,6 +852,39 @@ impl AppState {
             return;
         }
         self.devices = pkt.devices;
+        let mut refreshed = false;
+        if !pkt.background.is_empty() {
+            for mut sample in pkt.background {
+                let Some(dev) = self.devices.iter().find(|d| d.key == sample.device_key) else {
+                    continue;
+                };
+                let Some(idx) = pkt.routes.owner(dev, &self.devices) else {
+                    continue;
+                };
+                let p = &mut self.profiles.mice[idx];
+                if !p.charge.settling() {
+                    continue;
+                }
+                p.observe(&mut sample);
+                log_line(
+                    "BG",
+                    &format!(
+                        "{} raw={}% disp={}% settling={}",
+                        p.name,
+                        sample.raw_percent,
+                        sample.percent,
+                        p.charge.settling()
+                    ),
+                );
+                if idx == self.profiles.active && pkt.live.is_none() {
+                    self.check_battery_alerts(&sample);
+                    self.reading = Some(sample);
+                    self.add_or_update_tray_icon();
+                    refreshed = true;
+                }
+            }
+            self.save_profiles();
+        }
         if let Some(mut live) = pkt.live {
             let Some(dev) = self.devices.iter().find(|d| d.key == live.device_key) else {
                 return;
@@ -872,7 +923,7 @@ impl AppState {
             self.add_or_update_tray_icon();
             self.check_battery_alerts(&live);
             self.save_profiles();
-        } else {
+        } else if pkt.foreground_poll && !refreshed {
             if let Some(ref mut r) = self.reading {
                 self.profiles.current_mut().pause();
                 r.awake = false;
@@ -1328,6 +1379,28 @@ fn handle_flyout_action(act: FlyoutAction) {
     }
 }
 
+fn forecast_label(value: history::Forecast, charging: bool) -> String {
+    use history::Forecast;
+    let suffix = if charging { "to full" } else { "left" };
+    match value {
+        Forecast::Learning => "Learning".into(),
+        Forecast::Finishing => "Finishing...".into(),
+        Forecast::High(mins) => {
+            let step = if charging || mins < 30.0 { 1.0 } else { 5.0 };
+            format!(
+                "{} {suffix}",
+                format_duration_mins(((mins / step).round() * step) as i32)
+            )
+        }
+        Forecast::Range(lo, hi) => {
+            let (unit, div) = if lo >= 120.0 { ("h", 60.0) } else { ("m", 1.0) };
+            let lower = ((lo / div).floor() as i32).max(1);
+            let upper = ((hi / div).ceil() as i32).max(lower + 1);
+            format!("{lower}–{upper}{unit} {suffix}")
+        }
+    }
+}
+
 fn format_duration_mins(total_mins: i32) -> String {
     let m = total_mins.max(1);
     let hrs = m / 60;
@@ -1504,4 +1577,18 @@ unsafe extern "system" fn flyout_wnd_proc(
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
+}
+
+#[test]
+fn compact_forecast_labels() {
+    use history::Forecast;
+    assert_eq!(
+        forecast_label(Forecast::Range(18., 24.), true),
+        "18–24m to full"
+    );
+    assert_eq!(
+        forecast_label(Forecast::Range(300., 420.), false),
+        "5–7h left"
+    );
+    assert_eq!(forecast_label(Forecast::High(370.), false), "~6h 10m left");
 }

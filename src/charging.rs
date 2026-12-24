@@ -1,6 +1,6 @@
-//! Per-profile charging model. Raw firmware limits the displayed level.
+//! Per-profile charging model. A validated model can bridge a frozen USB reading.
 //! Time forecasts require multiple comparable, confirmed full charges.
-use crate::history::{consistent_median, HistoryPoint};
+use crate::history::{consistent_median, median, push_recent, uncertainty, Forecast, HistoryPoint};
 use std::fmt::Write;
 
 const SETTLE_SECONDS: u64 = 120;
@@ -20,8 +20,39 @@ struct Run {
     full: bool,
 }
 impl Run {
-    fn scale(self) -> f64 {
-        self.seconds as f64 / (units(self.end) - units(self.base))
+    fn spans(self) -> (f64, f64) {
+        (
+            (self.end.min(90) - self.base).max(0) as f64,
+            (self.end - self.base.max(90)).max(0) as f64,
+        )
+    }
+    fn valid(self) -> bool {
+        if !(0..=100).contains(&self.base) || !(0..=100).contains(&self.end) {
+            return false;
+        }
+        let gain = self.end - self.base;
+        gain >= 10
+            && self.seconds >= 300
+            && self.full == (self.end == 100)
+            && (12..=240).contains(&(self.seconds / gain as u64))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Curve {
+    fast: f64,
+    slow: f64,
+}
+impl Curve {
+    fn seconds(self, base: i32, end: i32) -> f64 {
+        (end.min(90) - base).max(0) as f64 * self.fast
+            + (end - base.max(90)).max(0) as f64 * self.slow
+    }
+    fn level(self, base: i32, elapsed: u64) -> i32 {
+        (base.min(99)..=99)
+            .rev()
+            .find(|&p| self.seconds(base, p) <= elapsed as f64)
+            .unwrap_or(base.min(99))
     }
 }
 
@@ -29,6 +60,8 @@ impl Run {
 pub struct Charging {
     session: Option<Session>,
     runs: Vec<Run>,
+    pub eta_errors: Vec<(i32, f64)>,
+    pub pct_errors: Vec<(i32, f64)>,
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -42,19 +75,18 @@ struct Session {
     stable_count: u8,
     settled: bool,
     last_move: u64,
+    pred_secs: u64,
+    uncertain_base: bool,
+    unplug_prediction: Option<i32>,
+    base_mv: i32,
+    voltage_rise: bool,
+    last_raw: i32,
+    unchanged_since: u64,
 }
 
 impl Charging {
     fn learn(&mut self, run: Run) {
-        if !(0..=100).contains(&run.base) || !(0..=100).contains(&run.end) {
-            return;
-        }
-        let gain = run.end - run.base;
-        if gain < 10
-            || run.seconds < 300
-            || (run.full && run.end != 100)
-            || !(12..=240).contains(&(run.seconds / gain as u64))
-        {
+        if !run.valid() {
             return;
         }
         // Partial sessions must not crowd out the full-charge observations.
@@ -66,31 +98,159 @@ impl Charging {
         self.runs.push(run);
     }
 
-    fn scale(&self, base: i32, full_only: bool) -> Option<f64> {
-        let mut samples: Vec<_> = self
+    // Fit seconds per point on either side of 90%. Full runs determine
+    // the total duration. Partial runs constrain the faster first phase.
+    fn fit(&self, base: i32, full_only: bool) -> Option<(Curve, Vec<f64>)> {
+        let similar = |r: &&Run| (r.base - base).abs() <= 25;
+        let full: Vec<_> = self
             .runs
             .iter()
-            .rev()
-            .filter(|r| (!full_only || r.full) && (r.base - base).abs() <= 20)
+            .filter(similar)
+            .filter(|r| r.full)
             .collect();
-        samples.sort_by_key(|r| (r.base - base).abs());
-        consistent_median(samples.into_iter().take(7).map(|r| r.scale()))
+        let partial: Vec<_> = self
+            .runs
+            .iter()
+            .filter(similar)
+            .filter(|r| !r.full)
+            .collect();
+        let scale = |r: &&Run| {
+            let (a, b) = r.spans();
+            r.seconds as f64 / (a + 3.0 * b)
+        };
+        let samples: Vec<_> = full.iter().map(scale).collect();
+        let Some(mut fast) = consistent_median(samples.iter().copied()) else {
+            if full_only {
+                return None;
+            }
+            let fast = consistent_median(partial.iter().map(scale))?;
+            return Some((
+                Curve {
+                    fast,
+                    slow: fast * 3.0,
+                },
+                vec![],
+            ));
+        };
+        let mut slow = 3.0 * fast;
+        let mut fractions: Vec<_> = partial
+            .iter()
+            .filter_map(|r| {
+                let (a, b) = r.spans();
+                (a >= 10.0).then(|| r.seconds as f64 / (a + 3.0 * b))
+            })
+            .collect();
+        for _ in 0..2 {
+            let Some(mid) = median(fractions.clone()) else {
+                break;
+            };
+            if fractions
+                .iter()
+                .filter(|&&v| (v - mid).abs() <= mid * 0.3)
+                .count()
+                < 2
+            {
+                break;
+            }
+            fast = mid.clamp(12.0, 240.0);
+            let residual = median(
+                full.iter()
+                    .map(|r| {
+                        let (a, b) = r.spans();
+                        (r.seconds as f64 - fast * a) / b
+                    })
+                    .collect(),
+            )?;
+            slow = residual.clamp(fast, 6.0 * fast);
+            fractions = partial
+                .iter()
+                .filter_map(|r| {
+                    let (a, b) = r.spans();
+                    let x = (r.seconds as f64 - slow * b) / a;
+                    (a >= 10.0 && (12.0..=240.0).contains(&x)).then_some(x)
+                })
+                .collect();
+        }
+        // Anchor the total to the median full run even when the ratio hits a bound.
+        let ratio = slow / fast;
+        let normalized: Vec<_> = full
+            .iter()
+            .map(|r| {
+                let (a, b) = r.spans();
+                r.seconds as f64 / (a + ratio * b)
+            })
+            .collect();
+        let fast = consistent_median(normalized.iter().copied())?;
+        Some((
+            Curve {
+                fast,
+                slow: fast * ratio,
+            },
+            normalized,
+        ))
     }
 
+    fn comparable(errors: &[(i32, f64)], base: i32) -> Vec<f64> {
+        errors
+            .iter()
+            .filter_map(|&(b, e)| ((b - base).abs() <= 25).then_some(e))
+            .collect()
+    }
+
+    pub fn forecast(&self, now: u64) -> Forecast {
+        let Some(s) = self.session else {
+            return Forecast::Learning;
+        };
+        if s.uncertain_base || s.unplug.is_some() || now < s.start {
+            return Forecast::Learning;
+        }
+        let Some((curve, samples)) = self.fit(s.base, true) else {
+            return Forecast::Learning;
+        };
+        let total = if s.pred_secs > 0 {
+            s.pred_secs as f64
+        } else {
+            curve.seconds(s.base, 100).round()
+        };
+        let elapsed = (now - s.start) as f64;
+        if elapsed > total * 1.35 {
+            return Forecast::Learning;
+        }
+        if elapsed >= total || s.full_since.is_some() {
+            return Forecast::Finishing;
+        }
+        let errors = Self::comparable(&self.eta_errors, s.base);
+        let left = (total - elapsed) / 60.0;
+        match uncertainty(&errors, samples, 1.0) {
+            None => Forecast::High(left),
+            Some(w) => Forecast::Range(
+                ((total * (1.0 - w) - elapsed) / 60.0).max(0.0),
+                (total * (1.0 + w) - elapsed) / 60.0,
+            ),
+        }
+    }
+
+    #[cfg(test)]
     pub fn seconds_left(&self, now: u64) -> Option<u64> {
         let s = self.session?;
         if s.unplug.is_some() || s.full_since.is_some() || now < s.start {
             return None;
         }
-        let total = ((units(100) - units(s.base)) * self.scale(s.base, true)?).round() as u64;
-        // Countdown is anchored to elapsed time, independent of USB plateaus.
-        // Retire a missed prediction instead of repeatedly claiming one minute.
+        let total = self.fit(s.base, true)?.0.seconds(s.base, 100).round() as u64;
         total.checked_sub(now - s.start).filter(|&n| n > 0)
+    }
+
+    pub fn seed(&mut self, other: &Self) {
+        if other.runs.len() >= self.runs.len() {
+            self.runs.clone_from(&other.runs);
+        }
+        self.eta_errors.clone_from(&other.eta_errors);
+        self.pct_errors.clone_from(&other.pct_errors);
     }
 
     pub fn merge_rate(&mut self, source: &Self) {
         if self.runs.is_empty() {
-            self.runs.clone_from(&source.runs);
+            self.seed(source);
         }
     }
     pub fn anchored(&self) -> bool {
@@ -100,6 +260,9 @@ impl Charging {
         self.session.is_some_and(|s| s.unplug.is_some())
     }
 
+    pub fn settle_deadline(&self) -> Option<u64> {
+        self.session?.unplug.map(|t| t.saturating_add(MAX_SETTLE))
+    }
     fn wireless(
         &mut self,
         mut s: Session,
@@ -108,6 +271,11 @@ impl Charging {
         raw: i32,
         replay: bool,
     ) -> i32 {
+        if s.unplug.is_none() && !replay {
+            s.unplug_prediction = self
+                .fit(s.base, false)
+                .map(|(curve, _)| curve.level(s.base, now.saturating_sub(s.start)));
+        }
         let unplug = *s.unplug.get_or_insert(now);
         let elapsed = now.saturating_sub(unplug);
         if !s.settled && elapsed >= SETTLE_SECONDS {
@@ -124,13 +292,24 @@ impl Charging {
                 && s.stable_count >= 3
                 && now.saturating_sub(s.stable_since) >= 60
             {
-                if !replay {
-                    self.learn(Run {
+                if !replay && !s.uncertain_base {
+                    let run = Run {
                         base: s.base,
                         end: raw,
                         seconds: unplug.saturating_sub(s.start),
                         full: false,
-                    });
+                    };
+                    // A first 100% only after unplug gives no exact finish time.
+                    if raw < 100 && run.seconds >= 300 {
+                        if let Some(pred) = s.unplug_prediction {
+                            push_recent(
+                                &mut self.pct_errors,
+                                (s.base, (pred - raw).abs() as f64),
+                                20,
+                            );
+                        }
+                    }
+                    self.learn(run);
                 }
                 s.settled = true;
             } else if elapsed >= MAX_SETTLE {
@@ -150,7 +329,12 @@ impl Charging {
         } else if !s.settled && delta > 0 {
             prev.pct
         } else {
-            let step = (now.saturating_sub(s.last_move) / 15).min(2) as i32;
+            let cap = if s.settled && now.saturating_sub(prev.epoch) > 60 {
+                10
+            } else {
+                2
+            };
+            let step = (now.saturating_sub(s.last_move) / 15).min(cap) as i32;
             prev.pct + delta.clamp(-step, step)
         };
         if pct != prev.pct {
@@ -170,6 +354,16 @@ impl Charging {
         point: HistoryPoint,
         replay: bool,
     ) -> i32 {
+        self.observe(prev, point, 0, replay)
+    }
+
+    pub fn observe(
+        &mut self,
+        prev: Option<HistoryPoint>,
+        point: HistoryPoint,
+        mv: i32,
+        replay: bool,
+    ) -> i32 {
         let HistoryPoint {
             epoch: now,
             pct: raw,
@@ -181,9 +375,18 @@ impl Charging {
             return raw;
         };
         if charging && !prev.charging {
+            // A rapid replug during settling lacks a trustworthy wireless baseline.
+            let usable = !self.settling() && !replay;
             self.session = Some(Session {
                 start: now,
                 base: prev.pct,
+                uncertain_base: !usable,
+                pred_secs: self
+                    .fit(prev.pct, true)
+                    .map_or(0, |(curve, _)| curve.seconds(prev.pct, 100).round() as u64),
+                base_mv: mv,
+                unchanged_since: now,
+                last_raw: raw,
                 ..Session::default()
             });
         }
@@ -194,6 +397,16 @@ impl Charging {
             return self.wireless(s, prev, now, raw, replay);
         }
         let elapsed = now.saturating_sub(s.start);
+        if s.base_mv == 0 && mv > 0 {
+            s.base_mv = mv;
+        }
+        if s.base_mv > 0 && mv > s.base_mv + 20 {
+            s.voltage_rise = true;
+        }
+        if raw != s.last_raw {
+            s.last_raw = raw;
+            s.unchanged_since = now;
+        }
         if raw == 100 {
             if prev.pct == 100 {
                 self.session = None;
@@ -201,13 +414,24 @@ impl Charging {
             }
             let since = *s.full_since.get_or_insert(now);
             if now.saturating_sub(since) >= 30 && elapsed >= (100 - s.base) as u64 * 12 {
-                if !replay {
-                    self.learn(Run {
+                if !replay && !s.uncertain_base {
+                    let run = Run {
                         base: s.base,
                         end: 100,
                         seconds: since.saturating_sub(s.start),
                         full: true,
-                    });
+                    };
+                    if run.valid() && s.pred_secs > 0 {
+                        push_recent(
+                            &mut self.eta_errors,
+                            (
+                                s.base,
+                                (s.pred_secs as f64 / run.seconds as f64 - 1.0).abs(),
+                            ),
+                            20,
+                        );
+                    }
+                    self.learn(run);
                 }
                 self.session = None;
                 return 100;
@@ -216,10 +440,24 @@ impl Charging {
             s.full_since = None;
         }
         self.session = Some(s);
-        // With sparse data the old 47 s/point prior only limits visible jumps.
-        // Never use that fallback to produce an ETA.
-        let scale = self.scale(s.base, false).unwrap_or(47.0);
-        let budget = units(s.base) + elapsed as f64 / scale;
+        if let Some((curve, _)) = self.fit(s.base, false) {
+            let ceiling = curve.level(s.base, elapsed);
+            if !replay
+                && !s.uncertain_base
+                && raw >= s.base
+                && raw < ceiling
+                && (s.base_mv == 0 || s.voltage_rise)
+                && now.saturating_sub(s.unchanged_since) >= 120
+            {
+                let errors = Self::comparable(&self.pct_errors, s.base);
+                if errors.len() >= 5 && errors.iter().sum::<f64>() <= 3.0 * errors.len() as f64 {
+                    return ceiling;
+                }
+            }
+            return raw.min(ceiling.max(prev.pct.min(99)));
+        }
+        // Cold start jump limiter only. Never derive a forecast from it.
+        let budget = units(s.base) + elapsed as f64 / 47.0;
         let ceiling = (0..=99).rev().find(|&p| units(p) <= budget).unwrap_or(0);
         raw.min(ceiling.max(prev.pct.min(99)))
     }
@@ -240,6 +478,17 @@ impl Charging {
                 s.stable_count,
                 s.settled as u8,
                 s.last_move
+            );
+            let _ = write!(
+                out,
+                ",{},{},{},{},{},{},{}",
+                s.pred_secs,
+                s.unplug_prediction.unwrap_or(101),
+                s.base_mv,
+                s.voltage_rise as u8,
+                s.last_raw,
+                s.unchanged_since,
+                s.uncertain_base as u8
             );
         }
         for r in &self.runs {
@@ -276,11 +525,18 @@ impl Charging {
                 stable_count: number().unwrap_or(0).min(3) as u8,
                 settled: number() == Some(1),
                 last_move: number().unwrap_or(0).min(now),
+                pred_secs: number().unwrap_or(0).min(86400),
+                unplug_prediction: number().filter(|&p| p <= 99).map(|v| v as i32),
+                base_mv: number().unwrap_or(0).min(4600) as i32,
+                voltage_rise: number() == Some(1),
+                last_raw: number().unwrap_or(0).min(100) as i32,
+                unchanged_since: number().unwrap_or(now).min(now),
+                uncertain_base: number() == Some(1),
             })
         })();
         let mut result = Self {
             session,
-            runs: Vec::new(),
+            ..Self::default()
         };
         for row in records {
             let mut f = row.split(',');
@@ -422,5 +678,76 @@ mod tests {
             charging: false,
         };
         assert_eq!(c.compensate(Some(p), point, false), 10);
+    }
+
+    const X1:&str="0;50,100,1893,1;35,100,2066,0;50,90,878,0;55,100,1789,1;55,100,1733,1;55,95,1151,0;45,100,2132,1";
+    #[test]
+    fn learn_both_slopes_and_exclude_unconfirmed_duration() {
+        let c = Charging::decode(X1, 0);
+        assert_eq!(c.runs.len(), 6);
+        let curve = c.fit(50, true).unwrap().0;
+        assert!(curve.slow / curve.fast > 4.0);
+        assert!((curve.level(50, 878) - 90).abs() <= 3);
+        assert!((curve.level(55, 1151) - 95).abs() <= 3);
+        let prior = Charging::decode(X1.rsplit_once(';').unwrap().0, 0);
+        let seconds = prior.fit(45, true).unwrap().0.seconds(45, 100);
+        println!(
+            "X1 fourth charge from earlier data: {:.0}s vs 2132s",
+            seconds
+        );
+        assert!((seconds - 2132.0).abs() < 180.0);
+    }
+
+    #[test]
+    fn frozen_prediction_survives_restart_and_scores_once() {
+        let mut c = Charging::decode("0;50,100,1400,1;50,100,1400,1;50,100,1400,1", 0);
+        let mut prev = HistoryPoint {
+            epoch: 1,
+            pct: 50,
+            charging: false,
+        };
+        for t in [10, 310, 610, 910, 1210, 1510, 1540, 1570] {
+            let p = HistoryPoint {
+                epoch: t,
+                pct: if t >= 1510 { 100 } else { 95 },
+                charging: true,
+            };
+            let pct = c.compensate(Some(prev), p, false);
+            prev = HistoryPoint { pct, ..p };
+            if t == 610 {
+                c = Charging::decode(&c.encode(), t);
+                assert_eq!(c.session.unwrap().pred_secs, 1400);
+                assert!(matches!(c.forecast(t), Forecast::Range(..)));
+                assert_eq!(c.forecast(1410), Forecast::Finishing);
+                assert_eq!(c.forecast(2000), Forecast::Learning);
+                c.eta_errors = vec![(50, 0.05); 5];
+                assert!(matches!(c.forecast(t), Forecast::High(_)));
+                c.eta_errors.clear();
+            }
+        }
+        assert_eq!(c.eta_errors.len(), 1);
+        assert!((c.eta_errors[0].1 - 100.0 / 1500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn first_full_after_unplug_never_trains() {
+        let mut c = Charging::decode("0,100,60,0,700", 700);
+        c.session.as_mut().unwrap().unplug_prediction = Some(85);
+        let mut prev = HistoryPoint {
+            epoch: 700,
+            pct: 90,
+            charging: false,
+        };
+        for epoch in [820, 850, 880, 910, 940, 970, 1000] {
+            let point = HistoryPoint {
+                epoch,
+                pct: 100,
+                charging: false,
+            };
+            let pct = c.compensate(Some(prev), point, false);
+            prev = HistoryPoint { pct, ..point };
+        }
+        assert!(c.runs.is_empty() && c.pct_errors.is_empty());
+        assert_eq!(prev.pct, 100);
     }
 }

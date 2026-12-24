@@ -61,12 +61,13 @@ If a cable or spare receiver appears separately, select that connection while it
 
 ### Battery estimates
 
-- **Charging** uses your last wireless reading to limit USB jumps. The estimate allows more time per percentage point above 80% and again above 90%. The firmware reading is always the upper limit while charging.
-- **Time to full** needs at least three consistent full charges from similar starting levels. The countdown follows elapsed time. **Calculating...** means the app lacks reliable data or the predicted finish time has passed.
-- **After unplugging**, the app waits two minutes and looks for three stable readings over at least another minute before learning from a partial charge. The displayed level adjusts gradually. Low battery warnings take priority.
-- **Time left** uses multiple measured discharge intervals for that mouse and polling rate. Long gaps, charging and polling changes interrupt the measurement.
+- **Charging** learns a separate speed below and above 90% for each mouse. A time range needs three consistent full charges from similar starting levels. **Finishing...** means the predicted time has just passed.
+- **Estimated percentage** appears with a tilde, such as **~91%**, in the popup and tooltip. A frozen USB reading can be exceeded only after five comparable predictions average at most three percentage points of error. Mice reporting voltage must also show a rise of more than 20 mV. Estimates stop at 99%.
+- **Battery settling** waits two minutes after unplugging, then checks for three stable readings spanning at least one minute. An online receiver can finish this check in the background for up to ten minutes. A first 100% reading after unplugging cannot establish when charging finished.
+- **Time left** estimates active use at the current polling rate. The app learns ten battery-level bands and skips long gaps. If the battery level holds during sleep, the measured time before sleep still counts.
+- **Learning** means there is too little reliable information. Ranges reflect observed variation. A single time estimate needs at least five predictions averaging at most 10% relative error. For discharge, the app tests 15-point drops and requires coverage of at least half the remaining battery range.
 
-Each mouse learns independently. On upgrade, identifiable local log readings from the past 30 days can seed the estimates. A single old rate is discarded. Readings stay on the PC.
+The tray, popup, alerts and 24-hour graph share one percentage. The app learns locally from normal use. Upgrading replays up to 30 days of identifiable local readings once. Battery percentages are estimates based on mouse telemetry.
 
 ### Compatibility
 

@@ -657,7 +657,15 @@ impl FlyoutState {
 
         // Big percentage on left
         let pct_str = if pct >= 0 {
-            format!("{}%", pct)
+            format!(
+                "{}{}%",
+                if self.reading.as_ref().is_some_and(|r| r.estimated) {
+                    "~"
+                } else {
+                    ""
+                },
+                pct
+            )
         } else {
             "--%".to_string()
         };
@@ -665,7 +673,7 @@ impl FlyoutState {
             &pct_str,
             ix + 14.0 * s,
             hero_y + 40.0 * s,
-            128.0 * s,
+            iw - 166.0 * s,
             42.0 * s,
             "Segoe UI Variable Display",
             37.0 * s,
@@ -751,7 +759,7 @@ impl FlyoutState {
         // Estimate timer + Since Charge / Raw USB note
         let est_y = hero_y + 106.0 * s;
         let est_left = if self.est_primary.is_empty() {
-            "Calculating estimate..."
+            "Learning"
         } else {
             self.est_primary.as_str()
         };
@@ -759,24 +767,20 @@ impl FlyoutState {
             est_left,
             ix + 14.0 * s,
             est_y,
-            iw * 0.54,
+            iw * 0.56 - 16.0 * s,
             18.0 * s,
             "Segoe UI Semibold",
             12.0 * s,
             false,
-            if charging {
-                argb(255, 74, 222, 128)
-            } else {
-                fg
-            },
+            if charging { success } else { fg },
             0,
         );
         if !self.est_secondary.is_empty() {
             canvas.draw_text(
                 &self.est_secondary,
-                ix + iw * 0.46,
+                ix + iw * 0.56,
                 est_y,
-                iw * 0.54 - 14.0 * s,
+                iw * 0.44 - 14.0 * s,
                 18.0 * s,
                 "Segoe UI",
                 11.0 * s,

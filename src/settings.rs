@@ -12,26 +12,10 @@ pub struct AppSettings {
     pub offset_x: i32,
     pub color_coded: bool,
     pub show_mouse_icon: bool,
-    pub tray_style: i32, // 0 = Number + Bar, 1 = Battery Icon
-    pub clear_taskbar_bg: bool, // Subtle dark glass pill backing for transparent/clear taskbars
+    pub tray_style: i32,          // 0 = Number + Bar, 1 = Battery Icon
+    pub clear_taskbar_bg: bool,   // Subtle dark glass pill backing for transparent/clear taskbars
     pub low_battery_alerts: bool, // Native Windows toast at <= threshold, <= 10%, and 100% full
     pub low_alert_threshold: i32, // 15, 20, 25, or 30
-    pub preferred_device: String,
-    pub last_percent: i32,
-    pub last_charging: bool,
-    pub last_voltage_mv: i32,
-    pub last_polling_hz: u32,
-    pub last_dpi: u32,
-    pub last_device_key: String,
-    pub last_product_name: String,
-    pub last_updated_epoch: u64,
-    pub learned_drain_pct_per_hr: f32, // 0.0 = not yet learned (use polling-rate prior)
-    pub pre_charge_pct: i32,           // True unplugged % captured right before plugging in
-    pub pre_charge_mv: i32,            // True unplugged mV captured right before plugging in
-    pub charge_mv_spike: i32,          // Measured USB internal-resistance mV jump while charging
-    pub charge_start_epoch: u64,       // Epoch seconds when current charging session began
-    pub last_unplug_epoch: u64,        // Epoch seconds when mouse was last unplugged
-    pub last_full_charge_epoch: u64,   // Epoch seconds when mouse last reached full charge
 }
 
 impl Default for AppSettings {
@@ -44,22 +28,6 @@ impl Default for AppSettings {
             clear_taskbar_bg: true,
             low_battery_alerts: true,
             low_alert_threshold: 20,
-            preferred_device: String::new(),
-            last_percent: -1,
-            last_charging: false,
-            last_voltage_mv: 0,
-            last_polling_hz: 0,
-            last_dpi: 0,
-            last_device_key: String::new(),
-            last_product_name: String::new(),
-            last_updated_epoch: 0,
-            learned_drain_pct_per_hr: 0.0,
-            pre_charge_pct: -1,
-            pre_charge_mv: 0,
-            charge_mv_spike: 0,
-            charge_start_epoch: 0,
-            last_unplug_epoch: 0,
-            last_full_charge_epoch: 0,
         }
     }
 }
@@ -71,12 +39,14 @@ impl AppSettings {
     }
 
     pub fn file_path() -> PathBuf {
-        Self::dir_path().join("settings.cfg")
+        Self::dir_path().join("appearance.cfg")
     }
 
     pub fn load() -> Self {
         let mut s = Self::default();
-        if let Ok(content) = fs::read_to_string(Self::file_path()) {
+        if let Ok(content) = fs::read_to_string(Self::file_path())
+            .or_else(|_| fs::read_to_string(Self::dir_path().join("settings.cfg")))
+        {
             for line in content.lines() {
                 if let Some((k, v)) = line.split_once('=') {
                     let k = k.trim();
@@ -119,74 +89,7 @@ impl AppSettings {
                                 }
                             }
                         }
-                        "PreferredDeviceKey" => s.preferred_device = v.to_string(),
-                        "LastPercent" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_percent = n;
-                            }
-                        }
-                        "LastCharging" => {
-                            if let Ok(b) = v.to_lowercase().parse() {
-                                s.last_charging = b;
-                            }
-                        }
-                        "LastVoltageMv" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_voltage_mv = n;
-                            }
-                        }
-                        "LastPollingHz" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_polling_hz = n;
-                            }
-                        }
-                        "LastDpi" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_dpi = n;
-                            }
-                        }
-                        "LastDeviceKey" => s.last_device_key = v.to_string(),
-                        "LastProductName" => s.last_product_name = v.to_string(),
-                        "LastUpdatedEpoch" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_updated_epoch = n;
-                            }
-                        }
-                        "LearnedDrainPctPerHr" => {
-                            if let Ok(f) = v.parse() {
-                                s.learned_drain_pct_per_hr = f;
-                            }
-                        }
-                        "PreChargePct" => {
-                            if let Ok(n) = v.parse() {
-                                s.pre_charge_pct = n;
-                            }
-                        }
-                        "PreChargeMv" => {
-                            if let Ok(n) = v.parse() {
-                                s.pre_charge_mv = n;
-                            }
-                        }
-                        "ChargeMvSpike" => {
-                            if let Ok(n) = v.parse() {
-                                s.charge_mv_spike = n;
-                            }
-                        }
-                        "ChargeStartEpoch" => {
-                            if let Ok(n) = v.parse() {
-                                s.charge_start_epoch = n;
-                            }
-                        }
-                        "LastUnplugEpoch" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_unplug_epoch = n;
-                            }
-                        }
-                        "LastFullChargeEpoch" => {
-                            if let Ok(n) = v.parse() {
-                                s.last_full_charge_epoch = n;
-                            }
-                        }
+
                         _ => {}
                     }
                 }
@@ -198,30 +101,9 @@ impl AppSettings {
     pub fn save(&self) {
         let _ = fs::create_dir_all(Self::dir_path());
         let text = format!(
-            "OffsetX={}\nColorCodedIcon={}\nShowMouseGlyph={}\nTrayStyle={}\nClearTaskbarBg={}\nLowBatteryAlerts={}\nLowAlertThreshold={}\nPreferredDeviceKey={}\nLastPercent={}\nLastCharging={}\nLastVoltageMv={}\nLastPollingHz={}\nLastDpi={}\nLastDeviceKey={}\nLastProductName={}\nLastUpdatedEpoch={}\nLearnedDrainPctPerHr={:.3}\nPreChargePct={}\nPreChargeMv={}\nChargeMvSpike={}\nChargeStartEpoch={}\nLastUnplugEpoch={}\nLastFullChargeEpoch={}\n",
-            self.offset_x,
-            self.color_coded,
-            self.show_mouse_icon,
-            self.tray_style,
-            self.clear_taskbar_bg,
-            self.low_battery_alerts,
-            self.low_alert_threshold,
-            self.preferred_device,
-            self.last_percent,
-            self.last_charging,
-            self.last_voltage_mv,
-            self.last_polling_hz,
-            self.last_dpi,
-            self.last_device_key,
-            self.last_product_name,
-            self.last_updated_epoch,
-            self.learned_drain_pct_per_hr,
-            self.pre_charge_pct,
-            self.pre_charge_mv,
-            self.charge_mv_spike,
-            self.charge_start_epoch,
-            self.last_unplug_epoch,
-            self.last_full_charge_epoch
+            "OffsetX={}\nColorCodedIcon={}\nShowMouseGlyph={}\nTrayStyle={}\nClearTaskbarBg={}\nLowBatteryAlerts={}\nLowAlertThreshold={}\n",
+            self.offset_x, self.color_coded, self.show_mouse_icon, self.tray_style,
+            self.clear_taskbar_bg, self.low_battery_alerts, self.low_alert_threshold
         );
         let _ = fs::write(Self::file_path(), text);
     }

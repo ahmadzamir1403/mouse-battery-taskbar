@@ -1,6 +1,6 @@
 //! Lightweight rotating troubleshooting log (`%LocalAppData%\MouseBatteryTaskbar\app.log`).
 //! Auto-rotates at 256 KB so disk usage stays tiny while keeping full diagnostics for
-//! HID polls, voltage calibration, anti-bounce decisions, DPI/polling writes, and alerts.
+//! HID polls, profiles, DPI/polling writes, and alerts.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -27,6 +27,12 @@ struct SYSTEMTIME {
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn FileTimeToSystemTime(file: *const u64, utc: *mut SYSTEMTIME) -> i32;
+    fn SystemTimeToTzSpecificLocalTime(
+        zone: *const std::ffi::c_void,
+        utc: *const SYSTEMTIME,
+        local: *mut SYSTEMTIME,
+    ) -> i32;
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
 }
 
@@ -47,11 +53,29 @@ fn timestamp_now() -> String {
             wMilliseconds: 0,
         };
         GetLocalTime(&mut st);
-        format!(
-            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-        )
+        format_stamp(st)
     }
+}
+
+pub fn local_timestamp(epoch: u64) -> Option<String> {
+    let file = epoch.checked_add(11644473600)?.checked_mul(10_000_000)?;
+    unsafe {
+        let mut utc = std::mem::zeroed();
+        let mut local = std::mem::zeroed();
+        if FileTimeToSystemTime(&file, &mut utc) == 0
+            || SystemTimeToTzSpecificLocalTime(ptr::null(), &utc, &mut local) == 0
+        {
+            return None;
+        }
+        Some(format_stamp(local))
+    }
+}
+
+fn format_stamp(st: SYSTEMTIME) -> String {
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
 }
 
 pub fn log_line(tag: &str, msg: &str) {

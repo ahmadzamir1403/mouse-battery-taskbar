@@ -6,7 +6,7 @@
 //!   auto-hide animation fluidity).
 //! - 100% anti-cheat safe (zero hooks, zero process scanning, zero `SendInput`, zero
 //!   game-covering overlays; HID polling touches only vendor UsagePage 0xFF02 briefly).
-//! - Live battery %, voltage, polling rate & DPI, smart calibrated charging %, 24h
+//! - Live battery %, voltage, polling rate & DPI, per-mouse profiles, 24h
 //!   sparkline history, "since last full charge" timer, custom low-battery threshold
 //!   notifications, and 100% "Fully Charged" alert.
 
@@ -17,6 +17,7 @@ mod gfx;
 mod hid_mouse;
 mod history;
 mod logger;
+mod profiles;
 mod settings;
 mod tray_icon;
 mod updater;
@@ -33,13 +34,15 @@ use hid_mouse::{
     check_dongle_online, enumerate_devices, get_idle_seconds, now_epoch_secs, query_device,
     set_dpi_stage, set_polling_hz, set_stage_dpi_value, BatteryReading, DetectedDevice,
 };
-use history::BatteryHistory;
 use logger::{log_line, open_log_file};
+use profiles::{ProfileStore, Routes};
 use settings::{
     is_light_taskbar, is_startup_enabled, promote_own_tray_icon, set_startup_enabled, AppSettings,
 };
 use tray_icon::{create_battery_hicon, TrayIconStyle};
-use updater::{check_latest_release, open_url_in_browser, releases_page_url, UpdateInfo, CURRENT_VERSION};
+use updater::{
+    check_latest_release, open_url_in_browser, releases_page_url, UpdateInfo, CURRENT_VERSION,
+};
 use win32::*;
 
 const HOST_CLASS: &str = "MouseBatteryRustHost";
@@ -64,8 +67,10 @@ const CMD_STARTUP: usize = 1010;
 const CMD_QUIT: usize = 1011;
 
 struct PollPacket {
+    routes: Routes,
     devices: Vec<DetectedDevice>,
     live: Option<BatteryReading>,
+    discovered: Vec<BatteryReading>,
 }
 
 struct UpdateCheckPacket {
@@ -81,7 +86,8 @@ struct AppState {
     settings: AppSettings,
     reading: Option<BatteryReading>,
     devices: Vec<DetectedDevice>,
-    history: BatteryHistory,
+    profiles: ProfileStore,
+    routes: Arc<Mutex<Routes>>,
     is_light: bool,
     flyout: Box<FlyoutState>,
     pending_poll: Arc<Mutex<Option<PollPacket>>>,
@@ -90,15 +96,6 @@ struct AppState {
     force_poll_flag: Arc<Mutex<bool>>,
     stop_flag: Arc<Mutex<bool>>,
     promote_attempts: u8,
-    // Drain-rate learning baseline (active discharging session)
-    drain_base_pct: i32,
-    drain_base_epoch: u64,
-    active_drain_secs: f64,
-    last_sample_epoch: u64,
-    // Notification hysteresis flags (prevent duplicate alerts)
-    warned_low: bool,
-    warned_crit_10: bool,
-    notified_full_100: bool,
 }
 
 static mut APP_PTR: *mut AppState = ptr::null_mut();
@@ -117,39 +114,20 @@ fn main() {
 
     let hinst = unsafe { GetModuleHandleW(ptr::null()) };
     let settings = AppSettings::load();
-    let history = BatteryHistory::load(now_epoch_secs());
+    let profiles = ProfileStore::load(&AppSettings::dir_path(), &settings, now_epoch_secs());
+    let cached_reading = profiles.current().cached();
+    let routes = Arc::new(Mutex::new(profiles.routes()));
+    profiles.save();
     log_line(
         "BOOT",
         &format!(
-            "MouseBatteryTaskbar v{} started (cached={}% mv={} chg={} hz={} dpi={} dev='{}')",
+            "MouseBatteryTaskbar v{} started (profiles={}, current={}, history={})",
             CURRENT_VERSION,
-            settings.last_percent,
-            settings.last_voltage_mv,
-            settings.last_charging,
-            settings.last_polling_hz,
-            settings.last_dpi,
-            settings.last_device_key
+            profiles.mice.len(),
+            profiles.current().name,
+            profiles.current().history.points.len()
         ),
     );
-
-    let cached_reading = if (0..=100).contains(&settings.last_percent) {
-        Some(BatteryReading {
-            device_key: settings.last_device_key.clone(),
-            product_name: settings.last_product_name.clone(),
-            percent: settings.last_percent,
-            raw_percent: settings.last_percent,
-            charging: settings.last_charging,
-            voltage_mv: settings.last_voltage_mv,
-            polling_hz: settings.last_polling_hz,
-            dpi: settings.last_dpi,
-            dpi_stages: Vec::new(),
-            dpi_stage_idx: 0,
-            awake: false,
-            updated_epoch: settings.last_updated_epoch,
-        })
-    } else {
-        None
-    };
 
     unsafe {
         let cls = wide(HOST_CLASS);
@@ -204,7 +182,8 @@ fn main() {
             settings,
             reading: cached_reading,
             devices: Vec::new(),
-            history,
+            profiles,
+            routes: Arc::clone(&routes),
             is_light: is_light_taskbar(),
             flyout,
             pending_poll: Arc::clone(&pending_poll),
@@ -213,13 +192,6 @@ fn main() {
             force_poll_flag: Arc::clone(&force_poll_flag),
             stop_flag: Arc::clone(&stop_flag),
             promote_attempts: 0,
-            drain_base_pct: -1,
-            drain_base_epoch: 0,
-            active_drain_secs: 0.0,
-            last_sample_epoch: 0,
-            warned_low: false,
-            warned_crit_10: false,
-            notified_full_100: false,
         });
 
         APP_PTR = app.as_mut() as *mut AppState;
@@ -242,6 +214,7 @@ fn main() {
             let mut last_charging = false;
             let mut prev_online_keys: Vec<String> = Vec::new();
             let mut active_key = String::new();
+            let mut previous_devices = Vec::<String>::new();
 
             loop {
                 if *stop_flag.lock().unwrap() {
@@ -255,13 +228,14 @@ fn main() {
                     was
                 };
 
+                let routing = routes.lock().unwrap().clone();
                 let idle = get_idle_seconds();
                 let just_woke = prev_idle > 20.0 && idle < 4.0;
                 prev_idle = idle;
 
                 let optimal_interval_secs = if last_charging {
                     30.0
-                } else if last_pct >= 0 && last_pct <= 20 {
+                } else if (0..=20).contains(&last_pct) {
                     60.0
                 } else {
                     180.0
@@ -275,8 +249,7 @@ fn main() {
                 let mut device_switched = false;
                 if active_user && !forced && last_online_check.elapsed().as_secs_f64() >= 5.0 {
                     last_online_check = Instant::now();
-                    let pref = AppSettings::load().preferred_device;
-                    if pref.is_empty() {
+                    if routing.preferred.is_none() {
                         let devs = enumerate_devices();
                         let mut cur_online = Vec::new();
                         for d in &devs {
@@ -311,22 +284,23 @@ fn main() {
                     || (last_charging && elapsed >= 30.0);
 
                 if should_poll {
-                    let pref = AppSettings::load().preferred_device;
                     let devices = enumerate_devices();
                     let mut live = None;
+                    let mut discovered = Vec::new();
 
-                    if !pref.is_empty() {
-                        if let Some(d) = devices
-                            .iter()
-                            .find(|d| d.key.eq_ignore_ascii_case(&pref))
-                        {
-                            live = query_device(d, if forced { 1100 } else { 800 });
-                        }
-                    } else {
+                    {
                         let mut order: Vec<usize> = Vec::with_capacity(devices.len());
                         if let Some(ref nk) = newly_online_key {
                             if let Some(pos) = devices.iter().position(|d| &d.key == nk) {
                                 order.push(pos);
+                            }
+                        }
+                        // A new wired connection may not implement the receiver online flag.
+                        if !previous_devices.is_empty() {
+                            for (i, d) in devices.iter().enumerate() {
+                                if !previous_devices.contains(&d.key) && !order.contains(&i) {
+                                    order.push(i);
+                                }
                             }
                         }
                         if !active_key.is_empty() {
@@ -343,15 +317,32 @@ fn main() {
                         }
 
                         for idx in order {
-                            if let Some(r) =
-                                query_device(&devices[idx], if forced { 1000 } else { 700 })
+                            let d = &devices[idx];
+                            if routing
+                                .preferred
+                                .is_some_and(|pref| routing.owner(d, &devices) != Some(pref))
                             {
-                                live = Some(r);
-                                break;
+                                continue;
+                            }
+                            // Discover other online mice once, even when the first mouse
+                            // already answered. Never sample an inactive receiver for this.
+                            if live.is_some()
+                                && (routing.owner(d, &devices).is_some()
+                                    || check_dongle_online(d) != Some(true))
+                            {
+                                continue;
+                            }
+                            if let Some(r) = query_device(d, if forced { 1000 } else { 700 }) {
+                                if live.is_none() {
+                                    live = Some(r);
+                                } else {
+                                    discovered.push(r);
+                                }
                             }
                         }
                     }
 
+                    previous_devices = devices.iter().map(|d| d.key.clone()).collect();
                     if let Some(ref r) = live {
                         last_success = Instant::now();
                         has_live = true;
@@ -366,7 +357,12 @@ fn main() {
                         last_charging = false;
                     }
 
-                    *pending_poll.lock().unwrap() = Some(PollPacket { devices, live });
+                    *pending_poll.lock().unwrap() = Some(PollPacket {
+                        devices,
+                        live,
+                        discovered,
+                        routes: routing,
+                    });
                     PostMessageW(hwnd_raw as HWND, WM_POLL_RESULT, 0, 0);
                 }
 
@@ -459,7 +455,8 @@ impl AppState {
                     self.flyout.update_tag = None;
                     self.latest_update = None;
                     if pkt.manual {
-                        let msg = format!("You are running the latest version (v{}).", CURRENT_VERSION);
+                        let msg =
+                            format!("You are running the latest version (v{}).", CURRENT_VERSION);
                         self.show_battery_notification("Up to Date", &msg, NIIF_INFO);
                     }
                 }
@@ -477,121 +474,6 @@ impl AppState {
         }
     }
 
-    /// Piecewise-linear 1S LiPo open-circuit voltage (mV) -> % discharge curve.
-    fn voltage_mv_to_pct(mv: i32) -> i32 {
-        const TABLE: [(i32, i32); 11] = [
-            (3500, 0),
-            (3680, 10),
-            (3740, 20),
-            (3790, 30),
-            (3850, 45),
-            (3915, 55),
-            (3950, 60),
-            (3990, 70),
-            (4050, 85),
-            (4120, 95),
-            (4200, 100),
-        ];
-        if mv <= TABLE[0].0 {
-            return 0;
-        }
-        if mv >= TABLE[TABLE.len() - 1].0 {
-            return 100;
-        }
-        for w in TABLE.windows(2) {
-            let (v0, p0) = w[0];
-            let (v1, p1) = w[1];
-            if mv >= v0 && mv <= v1 {
-                let frac = (mv - v0) as f32 / (v1 - v0) as f32;
-                return (p0 as f32 + frac * (p1 - p0) as f32).round() as i32;
-            }
-        }
-        50
-    }
-
-    /// Returns true if two `VID:PID` device keys share the same USB vendor ID
-    /// (e.g., wireless dongle `373B:101B` and wired USB mode `373B:1016` of the same mouse).
-    fn same_vendor(a: &str, b: &str) -> bool {
-        let va = a.split(':').next().unwrap_or("");
-        let vb = b.split(':').next().unwrap_or("");
-        !va.is_empty() && va.eq_ignore_ascii_case(vb)
-    }
-
-    /// Computes live voltage-calibrated display % while charging by measuring the exact
-    /// USB constant-current (CC) voltage spike (`charge_mv_spike`) during the first ~65s
-    /// of plug-in and tapering it only during the constant-voltage (CV) phase (> 4150 mV).
-    fn calibrate_charging_percent(&mut self, live: &BatteryReading, now: u64) -> i32 {
-        if live.raw_percent >= 100 {
-            return 100;
-        }
-
-        let elapsed = now.saturating_sub(self.settings.charge_start_epoch);
-
-        // Measure and refine the settled CC voltage spike over the first ~65s of charging,
-        // since the USB charger IC takes ~30-50s to ramp up to full CC current.
-        if elapsed <= 65 && self.settings.pre_charge_mv > 3300 && live.voltage_mv > 3500 {
-            let expected_ocv_gain = ((elapsed as i32) * 8) / 60;
-            let raw_jump = live.voltage_mv - self.settings.pre_charge_mv - expected_ocv_gain;
-            if raw_jump >= 60 {
-                let measured = raw_jump.clamp(60, 240);
-                if measured > self.settings.charge_mv_spike {
-                    self.settings.charge_mv_spike = measured;
-                    log_line(
-                        "CAL",
-                        &format!(
-                            "Measured USB charge voltage spike: +{} mV (pre={} mV -> chg={} mV, t={}s)",
-                            measured, self.settings.pre_charge_mv, live.voltage_mv, elapsed
-                        ),
-                    );
-                }
-            }
-        }
-
-        let spike = if self.settings.charge_mv_spike > 0 {
-            self.settings.charge_mv_spike
-        } else if elapsed <= 65 && self.settings.pre_charge_mv > 3300 && live.voltage_mv > 3500 {
-            // Charger hasn't finished initial ramp yet; use instantaneous delta so display stays steady
-            (live.voltage_mv - self.settings.pre_charge_mv).clamp(0, 240)
-        } else {
-            150 // Typical CC charge IR + polarization jump if app started already plugged in
-        };
-
-        let mut est = if live.voltage_mv >= 3500 {
-            // CC phase (<= 4150 mV): constant current -> full spike subtraction.
-            // CV phase (> 4150 mV): current tapers smoothly toward 0 as cell reaches 4200 mV.
-            let taper = if live.voltage_mv <= 4150 {
-                1.0f32
-            } else {
-                (((4200 - live.voltage_mv).max(0) as f32) / 50.0)
-                    .clamp(0.0, 1.0)
-                    .sqrt()
-            };
-            let est_ocv = (live.voltage_mv as f32 - spike as f32 * taper).round() as i32;
-            Self::voltage_mv_to_pct(est_ocv)
-        } else {
-            let taper = ((100 - live.raw_percent).max(0) as f32 / 50.0).min(1.0);
-            live.raw_percent - (18.0 * taper).round() as i32
-        };
-
-        // Keep monotonic upward climb during an active charging session
-        if self.settings.last_charging && self.settings.last_percent >= 0 {
-            est = est.max(self.settings.last_percent);
-        } else if self.settings.pre_charge_pct >= 0 && elapsed < 10800 {
-            est = est.max(self.settings.pre_charge_pct);
-        }
-
-        // Allow smooth 95->99% climb during late CV trickle when firmware holds raw at 95%
-        let cap = if live.raw_percent >= 95 {
-            99
-        } else if self.settings.pre_charge_pct >= 0 {
-            live.raw_percent.max(self.settings.pre_charge_pct)
-        } else {
-            live.raw_percent
-        };
-
-        est.min(cap).clamp(1, 99)
-    }
-
     fn compute_estimate(&self) -> (String, String) {
         let Some(ref r) = self.reading else {
             return ("Waiting for reading...".to_string(), String::new());
@@ -600,26 +482,37 @@ impl AppState {
             return ("Waiting for reading...".to_string(), String::new());
         }
 
+        if !r.awake {
+            return (
+                "Last reading".into(),
+                format!(
+                    "{} ago",
+                    format_duration_mins(
+                        (now_epoch_secs().saturating_sub(r.updated_epoch) / 60) as i32
+                    )
+                    .trim_start_matches('~')
+                ),
+            );
+        }
         if r.charging {
-            if r.raw_percent >= 100 {
-                return ("Fully charged (100%)".to_string(), "Ready to unplug".to_string());
+            if r.raw_percent == 100 && r.percent == 100 {
+                return (
+                    "Fully charged (100%)".to_string(),
+                    "Ready to unplug".to_string(),
+                );
             }
-            let rem_pct = (100 - r.percent).max(2) as f32;
-            let mins_left = (rem_pct * 0.78).round().max(4.0) as i32;
-            let primary = format!("Est. {} to full", format_duration_mins(mins_left));
-            let secondary = if r.raw_percent > r.percent + 2 {
-                format!("Raw {}% (USB voltage+)", r.raw_percent)
-            } else {
-                "Charging via USB".to_string()
-            };
-            return (primary, secondary);
+            let mins = (((100 - r.percent) as f32 * 0.78).round() as i32).max(4);
+            return (
+                format!("Est. {} to full", format_duration_mins(mins)),
+                "Charging via USB".to_string(),
+            );
         }
 
         // Discharging estimate using live polling rate prior or learned real-world drain rate
         let hz = if r.polling_hz > 0 {
             r.polling_hz
         } else {
-            self.settings.last_polling_hz
+            self.profiles.current().hz
         };
         let prior_rate = match hz {
             7000..=10000 => 3.8f32,
@@ -636,23 +529,29 @@ impl AppState {
             }
         };
 
-        let rate = if self.settings.learned_drain_pct_per_hr > 0.25 {
-            self.settings.learned_drain_pct_per_hr
-        } else {
-            prior_rate
-        };
+        let learned = self
+            .profiles
+            .current()
+            .rates
+            .get(&hz)
+            .copied()
+            .unwrap_or(0.0);
+        let rate = if learned > 0.0 { learned } else { prior_rate };
 
         let hours = (r.percent as f32 / rate).max(0.0);
         let mins = (hours * 60.0).round() as i32;
         let primary = format!("Est. {} left", format_duration_mins(mins));
 
         let now = now_epoch_secs();
-        let secondary = if self.settings.last_full_charge_epoch > 0
-            && now > self.settings.last_full_charge_epoch + 60
+        let secondary = if self.profiles.current().last_full > 0
+            && now > self.profiles.current().last_full + 60
         {
-            let since_mins = ((now - self.settings.last_full_charge_epoch) / 60) as i32;
-            format!("Since full: {}", format_duration_mins(since_mins).trim_start_matches('~'))
-        } else if self.settings.learned_drain_pct_per_hr > 0.25 {
+            let since_mins = ((now - self.profiles.current().last_full) / 60) as i32;
+            format!(
+                "Since full: {}",
+                format_duration_mins(since_mins).trim_start_matches('~')
+            )
+        } else if learned > 0.25 {
             format!("~{:.1}%/hr (learned)", rate)
         } else if hz > 0 {
             format!("~{:.1}%/hr ({}Hz est.)", rate, hz)
@@ -660,154 +559,6 @@ impl AppState {
             format!("~{:.1}%/hr", rate)
         };
         (primary, secondary)
-    }
-
-    fn update_drain_and_charge_tracking(&mut self, live: &mut BatteryReading) {
-        let now = live.updated_epoch;
-        let same_device = !self.settings.last_device_key.is_empty()
-            && self
-                .settings
-                .last_device_key
-                .eq_ignore_ascii_case(&live.device_key);
-        let stale_gap = self.settings.last_updated_epoch == 0
-            || now.saturating_sub(self.settings.last_updated_epoch) > 7200;
-
-        let recent_transition = self.settings.last_updated_epoch > 0
-            && now.saturating_sub(self.settings.last_updated_epoch) <= 180;
-        let same_vendor_recent = !same_device
-            && recent_transition
-            && Self::same_vendor(&self.settings.last_device_key, &live.device_key);
-
-        if live.charging {
-            if !self.settings.last_charging {
-                let wired_handoff = same_vendor_recent
-                    && self.settings.last_voltage_mv > 3300
-                    && (live.voltage_mv == 0
-                        || (live.voltage_mv >= self.settings.last_voltage_mv - 40
-                            && live.voltage_mv <= self.settings.last_voltage_mv + 280));
-                if (same_device || wired_handoff) && self.settings.last_percent >= 0 {
-                    // Carry pre-charge baseline across wireless dongle -> wired USB switch
-                    self.settings.pre_charge_pct = self.settings.last_percent;
-                    self.settings.pre_charge_mv = self.settings.last_voltage_mv;
-                } else {
-                    self.settings.pre_charge_pct = -1;
-                    self.settings.pre_charge_mv = 0;
-                }
-                self.settings.charge_mv_spike = 0;
-                self.settings.charge_start_epoch = now;
-                log_line(
-                    "CHG",
-                    &format!(
-                        "Charging started on {} (prev={}, pre={}% {}mV, raw={}% {}mV)",
-                        live.device_key,
-                        self.settings.last_device_key,
-                        self.settings.pre_charge_pct,
-                        self.settings.pre_charge_mv,
-                        live.raw_percent,
-                        live.voltage_mv
-                    ),
-                );
-            }
-
-            live.percent = self.calibrate_charging_percent(live, now);
-
-            if live.raw_percent >= 100 {
-                self.settings.last_full_charge_epoch = now;
-            }
-
-            self.drain_base_pct = -1;
-            self.active_drain_secs = 0.0;
-            self.last_sample_epoch = now;
-            return;
-        }
-
-        // Just unplugged from charging -> cap temporary LiPo surface-charge spike
-        if self.settings.last_charging {
-            self.settings.last_unplug_epoch = now;
-            let prev_chg_pct = self.settings.last_percent;
-            if live.raw_percent >= 100 && live.voltage_mv >= 4160 {
-                self.settings.last_full_charge_epoch = now;
-            }
-            if (same_device || same_vendor_recent)
-                && prev_chg_pct >= 0
-                && live.raw_percent > prev_chg_pct + 4
-                && live.raw_percent < 100
-            {
-                let capped = (prev_chg_pct + 3).min(live.raw_percent);
-                log_line(
-                    "SMOOTH",
-                    &format!(
-                        "Post-unplug surface charge capped: raw={}% -> {}% (was {}% charging, {}mV)",
-                        live.raw_percent, capped, prev_chg_pct, live.voltage_mv
-                    ),
-                );
-                live.percent = capped;
-            }
-            self.drain_base_pct = live.percent;
-            self.drain_base_epoch = now;
-            self.active_drain_secs = 0.0;
-            self.last_sample_epoch = now;
-            return;
-        }
-
-        // Unplugged anti-bounce filter (battery cannot gain charge while wireless!)
-        if same_device && !stale_gap && self.settings.last_percent >= 0 {
-            let prev = self.settings.last_percent;
-            if live.percent > prev {
-                // Prevent upward rebound from load-sag recovery or post-unplug surface charge
-                log_line(
-                    "SMOOTH",
-                    &format!(
-                        "Anti-bounce clamped upward rebound: raw={}% -> kept {}% ({}mV)",
-                        live.raw_percent, prev, live.voltage_mv
-                    ),
-                );
-                live.percent = prev;
-            }
-        }
-
-        if live.raw_percent >= 100 && live.voltage_mv >= 4160 && self.settings.last_full_charge_epoch == 0 {
-            self.settings.last_full_charge_epoch = now;
-        }
-
-        if self.drain_base_pct < 0 || live.percent > self.drain_base_pct {
-            self.drain_base_pct = live.percent;
-            self.drain_base_epoch = now;
-            self.active_drain_secs = 0.0;
-            self.last_sample_epoch = now;
-            return;
-        }
-
-        if self.last_sample_epoch > 0 && now > self.last_sample_epoch {
-            let dt = (now - self.last_sample_epoch) as f64;
-            if dt <= 360.0 {
-                self.active_drain_secs += dt;
-            }
-        }
-        self.last_sample_epoch = now;
-
-        let dropped = self.drain_base_pct - live.percent;
-        if dropped >= 2 && self.active_drain_secs >= 900.0 {
-            let obs_rate = ((dropped as f64) / (self.active_drain_secs / 3600.0)) as f32;
-            if (0.3..=12.0).contains(&obs_rate) {
-                if self.settings.learned_drain_pct_per_hr <= 0.25 {
-                    self.settings.learned_drain_pct_per_hr = obs_rate;
-                } else {
-                    self.settings.learned_drain_pct_per_hr =
-                        self.settings.learned_drain_pct_per_hr * 0.7 + obs_rate * 0.3;
-                }
-                log_line(
-                    "DRAIN",
-                    &format!(
-                        "Updated learned drain rate: {:.2}%/hr (dropped {}% over {:.0}s)",
-                        self.settings.learned_drain_pct_per_hr, dropped, self.active_drain_secs
-                    ),
-                );
-                self.drain_base_pct = live.percent;
-                self.drain_base_epoch = now;
-                self.active_drain_secs = 0.0;
-            }
-        }
     }
 
     fn build_tooltip(&self) -> String {
@@ -931,7 +682,11 @@ impl AppState {
     fn get_dpi_scale(&self) -> f32 {
         unsafe {
             let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), ptr::null());
-            let target = if !tray.is_null() { tray } else { self.host_hwnd };
+            let target = if !tray.is_null() {
+                tray
+            } else {
+                self.host_hwnd
+            };
             let dpi = GetDpiForWindow(target);
             if (96..=480).contains(&dpi) {
                 dpi as f32 / 96.0
@@ -975,58 +730,64 @@ impl AppState {
 
         // 1. Fully charged (100%) notification while charging
         if live.charging {
-            self.warned_low = false;
-            self.warned_crit_10 = false;
-            if live.raw_percent >= 100 && !self.notified_full_100 {
-                self.notified_full_100 = true;
-                if self.settings.low_battery_alerts {
+            self.profiles.current_mut().warned_low = false;
+            self.profiles.current_mut().warned_crit_10 = false;
+            if live.raw_percent == 100
+                && live.percent == 100
+                && !self.profiles.current().notified_full_100
+            {
+                self.profiles.current_mut().notified_full_100 = true;
+                if self.profiles.current().alerts {
                     let body = format!(
                         "{} reached 100%. Unplug to go wireless and preserve battery health.",
                         name
                     );
-                    log_line("ALERT", &format!("Fully charged (100%) notification sent for {}", name));
+                    log_line(
+                        "ALERT",
+                        &format!("Fully charged (100%) notification sent for {}", name),
+                    );
                     self.show_battery_notification("Mouse Fully Charged (100%)", &body, NIIF_INFO);
                 }
             } else if live.raw_percent < 95 {
-                self.notified_full_100 = false;
+                self.profiles.current_mut().notified_full_100 = false;
             }
             return;
         }
 
         // Unplugged: reset full-charge flag once below 95%
         if live.percent < 95 {
-            self.notified_full_100 = false;
+            self.profiles.current_mut().notified_full_100 = false;
         }
 
         // 2. Low & Critical battery alerts with custom threshold + hysteresis
-        let thr = self.settings.low_alert_threshold.clamp(15, 30);
+        let thr = self.profiles.current().threshold.clamp(15, 30);
         if live.percent > thr + 5 {
-            self.warned_low = false;
-            self.warned_crit_10 = false;
+            self.profiles.current_mut().warned_low = false;
+            self.profiles.current_mut().warned_crit_10 = false;
             return;
         }
         if live.percent > 15 {
-            self.warned_crit_10 = false;
+            self.profiles.current_mut().warned_crit_10 = false;
         }
 
-        if !self.settings.low_battery_alerts {
+        if !self.profiles.current().alerts {
             return;
         }
 
         let (est, _) = self.compute_estimate();
         let est_short = est.strip_prefix("Est. ").unwrap_or(&est);
 
-        if live.percent <= 10 && !self.warned_crit_10 {
-            self.warned_crit_10 = true;
-            self.warned_low = true;
+        if live.percent <= 10 && !self.profiles.current().warned_crit_10 {
+            self.profiles.current_mut().warned_crit_10 = true;
+            self.profiles.current_mut().warned_low = true;
             let title = format!("Mouse Battery Critical ({}%)", live.percent);
             let body = format!(
                 "{} is at {}% ({}). Plug in now to charge!",
                 name, live.percent, est_short
             );
             self.show_battery_notification(&title, &body, NIIF_ERROR);
-        } else if live.percent <= thr && !self.warned_low {
-            self.warned_low = true;
+        } else if live.percent <= thr && !self.profiles.current().warned_low {
+            self.profiles.current_mut().warned_low = true;
             let title = format!("Mouse Battery Low ({}%)", live.percent);
             let body = format!(
                 "{} has {}% remaining ({}). Plug in soon.",
@@ -1038,39 +799,59 @@ impl AppState {
 
     fn sync_flyout(&mut self) {
         let (est_p, est_s) = self.compute_estimate();
-        let spark = self.history.last_24h(now_epoch_secs());
-        self.flyout.sync_data(
-            &self.reading,
-            &self.devices,
-            &self.settings,
-            self.is_light,
-            &est_p,
-            &est_s,
-            &spark,
-        );
+        let p = self.profiles.current();
+        let spark = p.history.last_24h(now_epoch_secs());
+        let mut view = self.settings.clone();
+        view.low_alert_threshold = p.threshold;
+        view.low_battery_alerts = p.alerts;
+        let routes = self.profiles.routes();
+        self.flyout.connected = self
+            .devices
+            .iter()
+            .any(|d| routes.owner(d, &self.devices) == Some(self.profiles.active));
+        self.flyout.names = self
+            .profiles
+            .mice
+            .iter()
+            .filter(|p| !p.connections.is_empty())
+            .map(|p| p.name.clone())
+            .collect();
+        self.flyout.preferred = self.profiles.preferred;
+        self.flyout.slow_receiver = self
+            .live_device()
+            .is_some_and(|d| d.product_name.to_ascii_lowercase().contains("1k"));
+        self.flyout.cached_hz = p.hz;
+        self.flyout.cached_dpi = p.dpi;
+        self.flyout.current_name = p.name.clone();
+        self.flyout
+            .sync_data(&self.reading, &view, self.is_light, &est_p, &est_s, &spark);
     }
 
     fn apply_poll_packet(&mut self, pkt: PollPacket) {
+        if pkt.routes != self.profiles.routes() {
+            self.request_poll();
+            return;
+        }
         self.devices = pkt.devices;
         if let Some(mut live) = pkt.live {
-            self.update_drain_and_charge_tracking(&mut live);
-            self.settings.last_percent = live.percent;
-            self.settings.last_charging = live.charging;
-            self.settings.last_voltage_mv = live.voltage_mv;
-            if live.polling_hz > 0 {
-                self.settings.last_polling_hz = live.polling_hz;
+            let Some(dev) = self.devices.iter().find(|d| d.key == live.device_key) else {
+                return;
+            };
+            let idx = self.profiles.resolve(dev, &self.devices, &self.settings);
+            if idx != self.profiles.active {
+                self.flyout.pressed = FlyoutAction::None;
+                self.flyout.hovered = FlyoutAction::None;
             }
-            if live.dpi > 0 {
-                self.settings.last_dpi = live.dpi;
+            self.profiles.select(idx);
+            for mut sample in pkt.discovered {
+                if let Some(other) = self.devices.iter().find(|d| d.key == sample.device_key) {
+                    let i = self.profiles.resolve(other, &self.devices, &self.settings);
+                    if i != idx {
+                        self.profiles.mice[i].observe(&mut sample);
+                    }
+                }
             }
-            self.settings.last_device_key = live.device_key.clone();
-            self.settings.last_product_name = live.product_name.clone();
-            self.settings.last_updated_epoch = live.updated_epoch;
-            self.settings.save();
-
-            self.history
-                .record(live.updated_epoch, live.percent, live.charging);
-
+            self.profiles.current_mut().observe(&mut live);
             log_line(
                 "POLL",
                 &format!(
@@ -1089,8 +870,10 @@ impl AppState {
             self.reading = Some(live.clone());
             self.add_or_update_tray_icon();
             self.check_battery_alerts(&live);
+            self.save_profiles();
         } else {
             if let Some(ref mut r) = self.reading {
+                self.profiles.current_mut().pause();
                 r.awake = false;
                 r.charging = false;
             }
@@ -1098,6 +881,30 @@ impl AppState {
         }
 
         self.sync_flyout();
+    }
+
+    fn save_profiles(&self) {
+        *self.routes.lock().unwrap() = self.profiles.routes();
+        self.profiles.save();
+    }
+
+    fn select_profile(&mut self, idx: Option<usize>) {
+        if let Some(i) = idx {
+            if i >= self.profiles.mice.len() {
+                return;
+            }
+            self.profiles.select(i);
+            self.reading = self.profiles.current().cached();
+        }
+        self.profiles.preferred = idx;
+        self.save_profiles();
+        self.add_or_update_tray_icon();
+        self.request_poll();
+    }
+
+    fn live_device(&self) -> Option<DetectedDevice> {
+        let r = self.reading.as_ref().filter(|r| r.awake)?;
+        self.devices.iter().find(|d| d.key == r.device_key).cloned()
     }
 
     fn toggle_flyout(&mut self) {
@@ -1115,13 +922,96 @@ impl AppState {
         self.flyout.open_above(anchor, dpi);
     }
 
+    fn more_profiles(&mut self) {
+        unsafe {
+            let menu = CreatePopupMenu();
+            if menu.is_null() {
+                return;
+            }
+            for (i, p) in self.profiles.mice.iter().enumerate() {
+                let flags = if self.profiles.preferred == Some(i) {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(
+                    menu,
+                    flags,
+                    i + 1,
+                    wide(&p.name.replace('&', "&&")).as_ptr(),
+                );
+            }
+            let mut pt = POINT::default();
+            GetCursorPos(&mut pt);
+            let cmd = TrackPopupMenuEx(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                self.flyout.hwnd,
+                ptr::null(),
+            );
+            DestroyMenu(menu);
+            if cmd > 0 {
+                self.select_profile(Some(cmd as usize - 1));
+            }
+        }
+    }
+
     fn show_context_menu(&mut self) {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return;
             }
-            AppendMenuW(menu, MF_STRING, CMD_REFRESH, wide("Refresh Battery Now").as_ptr());
+            const LINK_BASE: usize = 1000;
+            const SPLIT: usize = 999;
+            let source = self.live_device();
+            if let Some(d) = source.as_ref() {
+                let choices = CreatePopupMenu();
+                let mut count = 0;
+                for (i, p) in self.profiles.mice.iter().enumerate() {
+                    if i != self.profiles.active {
+                        AppendMenuW(
+                            choices,
+                            MF_STRING,
+                            LINK_BASE + i,
+                            wide(&format!("Link to {}", p.name.replace('&', "&&"))).as_ptr(),
+                        );
+                        count += 1;
+                    }
+                }
+                if self.profiles.current().connections.len() > 1 {
+                    AppendMenuW(
+                        choices,
+                        MF_STRING,
+                        SPLIT,
+                        wide("Use separate profile").as_ptr(),
+                    );
+                    count += 1;
+                }
+                if count > 0 {
+                    const MF_POPUP: u32 = 0x10;
+                    AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        choices as usize,
+                        wide(&format!(
+                            "Connection · {}",
+                            d.product_name.replace('&', "&&")
+                        ))
+                        .as_ptr(),
+                    );
+                } else {
+                    DestroyMenu(choices);
+                }
+            }
+            AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_REFRESH,
+                wide("Refresh Battery Now").as_ptr(),
+            );
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
             AppendMenuW(
                 menu,
@@ -1169,12 +1059,12 @@ impl AppState {
             );
             let alert_txt = format!(
                 "Battery Alerts (<= {}% & 100%)",
-                self.settings.low_alert_threshold
+                self.profiles.current().threshold
             );
             AppendMenuW(
                 menu,
                 MF_STRING
-                    | if self.settings.low_battery_alerts {
+                    | if self.profiles.current().alerts {
                         MF_CHECKED
                     } else {
                         MF_UNCHECKED
@@ -1228,6 +1118,19 @@ impl AppState {
             ) as usize;
             DestroyMenu(menu);
 
+            if cmd >= SPLIT {
+                if let Some(d) = source.filter(|d| {
+                    self.live_device()
+                        .is_some_and(|current| current.key == d.key)
+                }) {
+                    self.profiles
+                        .move_connection(&d, cmd.checked_sub(LINK_BASE), &self.settings);
+                    self.reading = self.profiles.current().cached();
+                    self.select_profile(self.profiles.preferred);
+                    self.sync_flyout();
+                }
+                return;
+            }
             match cmd {
                 CMD_REFRESH => self.request_poll(),
                 CMD_STYLE_NUM => handle_flyout_action(FlyoutAction::SetTrayStyle(0)),
@@ -1236,7 +1139,7 @@ impl AppState {
                 CMD_COLOR => handle_flyout_action(FlyoutAction::ToggleColor),
                 CMD_ALERTS => handle_flyout_action(FlyoutAction::ToggleAlerts),
                 CMD_TEST_ALERT => {
-                    let thr = self.settings.low_alert_threshold;
+                    let thr = self.profiles.current().threshold;
                     let title = format!("Mouse Battery Low ({}%)", thr);
                     let body = format!(
                         "Wireless Mouse has {}% remaining. Plug in soon to charge.",
@@ -1267,27 +1170,26 @@ fn handle_flyout_action(act: FlyoutAction) {
         let app = &mut *APP_PTR;
         match act {
             FlyoutAction::SetDpiStage(stage_idx) => {
-                // Find the active device (or preferred device) and send hardware DPI switch
-                let target_key = app
-                    .reading
-                    .as_ref()
-                    .map(|r| r.device_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .unwrap_or_else(|| app.settings.preferred_device.clone());
-                let target_dev = app
-                    .devices
-                    .iter()
-                    .find(|d| d.key.eq_ignore_ascii_case(&target_key))
-                    .or_else(|| app.devices.first())
-                    .cloned();
+                // Only write to the endpoint that supplied the current live reading.
+                let target_dev = app.live_device();
+                if target_dev.is_none()
+                    || !app
+                        .reading
+                        .as_ref()
+                        .is_some_and(|r| !r.dpi_stages.is_empty())
+                {
+                    return;
+                }
 
                 // Optimistically update UI immediately for snappy feel
                 if let Some(ref mut r) = app.reading {
+                    if stage_idx >= r.dpi_stages.len() {
+                        return;
+                    }
                     if let Some(&new_dpi) = r.dpi_stages.get(stage_idx) {
                         r.dpi_stage_idx = stage_idx;
                         r.dpi = new_dpi;
-                        app.settings.last_dpi = new_dpi;
-                        app.settings.save();
+                        app.profiles.current_mut().dpi = new_dpi;
                     }
                 }
 
@@ -1303,32 +1205,31 @@ fn handle_flyout_action(act: FlyoutAction) {
                 }
             }
             FlyoutAction::AdjustDpi(delta) => {
-                let target_key = app
-                    .reading
-                    .as_ref()
-                    .map(|r| r.device_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .unwrap_or_else(|| app.settings.preferred_device.clone());
-                let target_dev = app
-                    .devices
-                    .iter()
-                    .find(|d| d.key.eq_ignore_ascii_case(&target_key))
-                    .or_else(|| app.devices.first())
-                    .cloned();
+                let target_dev = app.live_device();
+                if target_dev.is_none()
+                    || !app
+                        .reading
+                        .as_ref()
+                        .is_some_and(|r| !r.dpi_stages.is_empty())
+                {
+                    return;
+                }
 
                 let mut stage_idx: u8 = 0;
                 let mut next_dpi: u32 = 0;
                 if let Some(ref mut r) = app.reading {
+                    if r.dpi_stage_idx >= r.dpi_stages.len() {
+                        return;
+                    }
                     stage_idx = r.dpi_stage_idx as u8;
-                    let cur = if r.dpi > 0 { r.dpi } else { app.settings.last_dpi.max(800) };
+                    let cur = r.dpi_stages[r.dpi_stage_idx];
                     let raw_next = (cur as i32 + delta).clamp(50, 26000) as u32;
                     next_dpi = ((raw_next + 25) / 50) * 50;
                     r.dpi = next_dpi;
                     if let Some(slot) = r.dpi_stages.get_mut(stage_idx as usize) {
                         *slot = next_dpi;
                     }
-                    app.settings.last_dpi = next_dpi;
-                    app.settings.save();
+                    app.profiles.current_mut().dpi = next_dpi;
                 }
 
                 if next_dpi >= 50 {
@@ -1338,7 +1239,10 @@ fn handle_flyout_action(act: FlyoutAction) {
                             let ok = set_stage_dpi_value(&dev, stage_idx, next_dpi);
                             log_line(
                                 "HID",
-                                &format!("set_stage_dpi_value(stage={}, {} DPI) -> ok={}", stage_idx, next_dpi, ok),
+                                &format!(
+                                    "set_stage_dpi_value(stage={}, {} DPI) -> ok={}",
+                                    stage_idx, next_dpi, ok
+                                ),
                             );
                             if let Ok(mut f) = force_flag.lock() {
                                 *f = true;
@@ -1348,24 +1252,15 @@ fn handle_flyout_action(act: FlyoutAction) {
                 }
             }
             FlyoutAction::SetPollingHz(hz) => {
-                let target_key = app
-                    .reading
-                    .as_ref()
-                    .map(|r| r.device_key.clone())
-                    .filter(|k| !k.is_empty())
-                    .unwrap_or_else(|| app.settings.preferred_device.clone());
-                let target_dev = app
-                    .devices
-                    .iter()
-                    .find(|d| d.key.eq_ignore_ascii_case(&target_key))
-                    .or_else(|| app.devices.first())
-                    .cloned();
+                let target_dev = app.live_device();
+                if target_dev.is_none() || !app.reading.as_ref().is_some_and(|r| r.polling_hz > 0) {
+                    return;
+                }
 
                 if let Some(ref mut r) = app.reading {
                     r.polling_hz = hz;
                 }
-                app.settings.last_polling_hz = hz;
-                app.settings.save();
+                app.profiles.current_mut().hz = hz;
 
                 if let Some(dev) = target_dev {
                     let force_flag = Arc::clone(&app.force_poll_flag);
@@ -1378,24 +1273,18 @@ fn handle_flyout_action(act: FlyoutAction) {
                     });
                 }
             }
-            FlyoutAction::SelectDevice(idx) => {
-                if idx == 0 {
-                    app.settings.preferred_device.clear();
-                } else if let Some(d) = app.devices.get(idx - 1) {
-                    app.settings.preferred_device = d.key.clone();
-                }
-                app.settings.save();
-                app.request_poll();
-            }
+            FlyoutAction::SelectDevice(idx) => app.select_profile(idx.checked_sub(1)),
+            FlyoutAction::More => app.more_profiles(),
+            FlyoutAction::ShowSettings(settings) => app.flyout.settings_tab = settings,
             FlyoutAction::SetTrayStyle(style) => {
                 app.settings.tray_style = style;
                 app.settings.save();
                 app.add_or_update_tray_icon();
             }
             FlyoutAction::SetThreshold(thr) => {
-                app.settings.low_alert_threshold = thr.clamp(15, 30);
-                app.warned_low = false;
-                app.settings.save();
+                app.profiles.current_mut().threshold = thr.clamp(15, 30);
+                app.profiles.current_mut().warned_low = false;
+                app.save_profiles();
             }
             FlyoutAction::ToggleBackdrop => {
                 app.settings.clear_taskbar_bg = !app.settings.clear_taskbar_bg;
@@ -1408,8 +1297,8 @@ fn handle_flyout_action(act: FlyoutAction) {
                 app.add_or_update_tray_icon();
             }
             FlyoutAction::ToggleAlerts => {
-                app.settings.low_battery_alerts = !app.settings.low_battery_alerts;
-                app.settings.save();
+                app.profiles.current_mut().alerts = !app.profiles.current().alerts;
+                app.save_profiles();
             }
             FlyoutAction::ToggleStartup => {
                 set_startup_enabled(!is_startup_enabled());

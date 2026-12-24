@@ -1,16 +1,9 @@
-//! Sleek, custom-rendered Windows 11 Fluent dark/light glass flyout card.
-//! Features:
-//! - Hero battery card with live % (smart calibrated on USB), voltage, live polling rate
-//!   & DPI chip, glowing progress bar, estimate timer, "time since last full charge",
-//!   and a 24-hour anti-aliased sparkline battery curve.
-//! - Segmented device switcher (`Auto | 8K Dongle | 1K Dongle`), tray icon style switcher
-//!   (`Number + Bar | Battery Icon`), custom low-alert threshold selector (`15|20|25|30%`),
-//!   and smooth animated pill toggle switches.
+//! Native battery card with mouse profiles, a rolling chart, and two control tabs.
 
 use std::ptr;
 
 use crate::gfx::*;
-use crate::hid_mouse::{BatteryReading, DetectedDevice};
+use crate::hid_mouse::BatteryReading;
 use crate::history::HistoryPoint;
 use crate::settings::{is_startup_enabled, AppSettings};
 use crate::win32::*;
@@ -24,9 +17,11 @@ pub enum FlyoutAction {
     SetDpiStage(usize),  // 0..N onboard mouse DPI stage
     AdjustDpi(i32),      // Adjust active stage DPI by delta (e.g. -100, -50, +50, +100)
     SetPollingHz(u32),   // Switch hardware polling rate (125..8000 Hz)
-    SelectDevice(usize), // 0 = Auto, 1.. = device index + 1
-    SetTrayStyle(i32),   // 0 = % + Bar, 1 = Battery Icon
-    SetThreshold(i32),   // 15, 20, 25, 30
+    SelectDevice(usize), // 0 = Auto, 1.. = profile index + 1
+    More,
+    ShowSettings(bool),
+    SetTrayStyle(i32), // 0 = % + Bar, 1 = Battery icon
+    SetThreshold(i32), // 15, 20, 25, 30
     ToggleBackdrop,
     ToggleColor,
     ToggleAlerts,
@@ -71,7 +66,14 @@ pub struct FlyoutState {
     zones: Vec<HitZone>,
     pub on_action: Option<fn(FlyoutAction)>,
     pub reading: Option<BatteryReading>,
-    pub devices: Vec<DetectedDevice>,
+    pub settings_tab: bool,
+    pub names: Vec<String>,
+    pub current_name: String,
+    pub preferred: Option<usize>,
+    pub connected: bool,
+    pub cached_hz: u32,
+    pub cached_dpi: u32,
+    pub slow_receiver: bool,
     pub settings: AppSettings,
     pub est_primary: String,
     pub est_secondary: String,
@@ -81,12 +83,12 @@ pub struct FlyoutState {
 
 impl FlyoutState {
     pub fn logical_width() -> f32 {
-        344.0
+        364.0
     }
     pub fn logical_height(&self) -> f32 {
         // Exact symmetric 16px outer padding (+44px only when an update banner is shown)
         let extra = if self.update_tag.is_some() { 44.0 } else { 0.0 };
-        688.0 + extra
+        570.0 + extra
     }
     fn shadow_pad() -> f32 {
         14.0
@@ -124,7 +126,11 @@ impl FlyoutState {
                 open_anim: 0.0,
                 toggle_backdrop_t: if settings.clear_taskbar_bg { 1.0 } else { 0.0 },
                 toggle_color_t: if settings.color_coded { 1.0 } else { 0.0 },
-                toggle_alerts_t: if settings.low_battery_alerts { 1.0 } else { 0.0 },
+                toggle_alerts_t: if settings.low_battery_alerts {
+                    1.0
+                } else {
+                    0.0
+                },
                 toggle_startup_t: if is_startup_enabled() { 1.0 } else { 0.0 },
                 target_x: 0,
                 target_y: 0,
@@ -136,7 +142,14 @@ impl FlyoutState {
                 zones: Vec::new(),
                 on_action: Some(on_action),
                 reading: None,
-                devices: Vec::new(),
+                settings_tab: false,
+                names: Vec::new(),
+                current_name: String::new(),
+                preferred: None,
+                connected: false,
+                cached_hz: 0,
+                cached_dpi: 0,
+                slow_receiver: false,
                 settings: settings.clone(),
                 est_primary: String::new(),
                 est_secondary: String::new(),
@@ -170,7 +183,6 @@ impl FlyoutState {
     pub fn sync_data(
         &mut self,
         reading: &Option<BatteryReading>,
-        devices: &[DetectedDevice],
         settings: &AppSettings,
         is_light: bool,
         est_primary: &str,
@@ -178,7 +190,6 @@ impl FlyoutState {
         sparkline: &[HistoryPoint],
     ) {
         self.reading = reading.clone();
-        self.devices = devices.to_vec();
         self.settings = settings.clone();
         self.is_light = is_light;
         self.est_primary = est_primary.to_string();
@@ -230,7 +241,9 @@ impl FlyoutState {
             cx = mon_rect.left + margin;
         }
         if cy < mon_rect.top + margin {
-            cy = anchor_screen.bottom + gap;
+            cy = (anchor_screen.bottom + gap)
+                .min(mon_rect.bottom - card_h - margin)
+                .max(mon_rect.top + margin);
         }
 
         self.target_x = cx - pad;
@@ -455,31 +468,17 @@ impl FlyoutState {
             );
         }
 
-        let (bg_top, bg_bot, border_col, card_bg, card_border, fg, muted, pill_track) = if light {
+        let (background, card_bg, card_border, fg, muted, pill_track) = if light {
             (
-                argb(246, 250, 251, 254),
-                argb(246, 240, 242, 248),
-                argb(46, 15, 23, 42),
-                argb(210, 255, 255, 255),
-                argb(26, 15, 23, 42),
-                argb(255, 18, 21, 28),
-                argb(255, 100, 108, 122),
-                argb(24, 15, 23, 42),
+                0xfffafafa, 0xffffffff, 0xffe4e4e7, 0xff18181b, 0xff52525b, 0xffededf0,
             )
         } else {
             (
-                argb(244, 28, 30, 38),
-                argb(246, 19, 21, 27),
-                argb(34, 255, 255, 255),
-                argb(20, 255, 255, 255),
-                argb(20, 255, 255, 255),
-                argb(255, 246, 247, 251),
-                argb(255, 148, 154, 168),
-                argb(95, 8, 10, 14),
+                0xff09090b, 0xff141416, 0xff2c2c30, 0xfffafafa, 0xffaaaab4, 0xff222225,
             )
         };
-
-        canvas.fill_rounded_rect_grad(pad, pad, cw, ch, 15.0 * s, bg_top, bg_bot, true);
+        let border_col = card_border;
+        canvas.fill_rounded_rect(pad, pad, cw, ch, 15.0 * s, background);
         canvas.draw_rounded_rect(
             pad + 0.5,
             pad + 0.5,
@@ -494,8 +493,63 @@ impl FlyoutState {
         let iw = cw - 32.0 * s;
 
         // ── 1. HERO BATTERY CARD + SPECS + 24H SPARKLINE ────────────────────────
-        let hero_y = pad + 16.0 * s;
-        let hero_h = 198.0 * s;
+        let seg_y = pad + 16.0 * s;
+        let seg_h = 34.0 * s;
+        let mut dev_items: Vec<(String, FlyoutAction, bool)> = vec![(
+            "Auto".to_string(),
+            FlyoutAction::SelectDevice(0),
+            self.preferred.is_none(),
+        )];
+        let overflow = self.names.len() > 3;
+        for (i, name) in self
+            .names
+            .iter()
+            .take(if overflow { 2 } else { 3 })
+            .enumerate()
+        {
+            let short = name.strip_prefix("ATK ").unwrap_or(name);
+            let limit = if self.names.len() >= 3 { 9 } else { 13 };
+            let label = if short.chars().count() > limit {
+                format!(
+                    "{}...{}",
+                    short.chars().take(limit - 5).collect::<String>(),
+                    short
+                        .chars()
+                        .skip(short.chars().count() - 2)
+                        .collect::<String>()
+                )
+            } else {
+                short.to_string()
+            };
+            dev_items.push((
+                label,
+                FlyoutAction::SelectDevice(i + 1),
+                self.preferred == Some(i),
+            ));
+        }
+        if overflow {
+            dev_items.push((
+                "More".into(),
+                FlyoutAction::More,
+                self.preferred.is_some_and(|i| i >= 2),
+            ));
+        }
+        self.draw_segmented_bar(
+            &canvas,
+            ix,
+            seg_y,
+            iw,
+            seg_h,
+            &dev_items,
+            light,
+            pill_track,
+            card_border,
+            fg,
+            muted,
+        );
+
+        let hero_y = seg_y + seg_h + 12.0 * s;
+        let hero_h = 224.0 * s;
         canvas.fill_rounded_rect(ix, hero_y, iw, hero_h, 12.0 * s, card_bg);
         canvas.draw_rounded_rect(ix, hero_y, iw, hero_h, 12.0 * s, card_border, 1.0);
 
@@ -508,21 +562,15 @@ impl FlyoutState {
             .as_ref()
             .map(|r| r.polling_hz)
             .filter(|&v| v > 0)
-            .unwrap_or(self.settings.last_polling_hz);
+            .unwrap_or(self.cached_hz);
         let dpi = self
             .reading
             .as_ref()
             .map(|r| r.dpi)
             .filter(|&v| v > 0)
-            .unwrap_or(self.settings.last_dpi);
-        let prod_name = self
-            .reading
-            .as_ref()
-            .filter(|r| !r.product_name.is_empty())
-            .map(|r| r.product_name.as_str())
-            .or_else(|| self.devices.first().map(|d| d.product_name.as_str()))
-            .unwrap_or("Wireless Mouse");
-        let is_1k_dongle = prod_name.to_ascii_lowercase().contains("1k") || (hz > 0 && hz < 1000);
+            .unwrap_or(self.cached_dpi);
+        let prod_name = self.current_name.as_str();
+        let is_1k_dongle = self.slow_receiver || (hz > 0 && hz < 1000);
 
         let emblem_x = ix + 14.0 * s;
         let emblem_y = hero_y + 12.0 * s;
@@ -563,16 +611,16 @@ impl FlyoutState {
         let (st_text, st_fg, st_bg) = if charging {
             (
                 "⚡ Charging",
-                argb(255, 74, 222, 128),
+                if light { 0xff047857 } else { 0xff4ade80 },
                 argb(34, 34, 197, 94),
             )
         } else if awake && pct >= 0 {
             (
                 "● Active",
-                argb(255, 52, 211, 153),
+                if light { 0xff047857 } else { 0xff34d399 },
                 argb(30, 16, 185, 129),
             )
-        } else if !self.devices.is_empty() {
+        } else if self.connected {
             (
                 "☾ Sleeping",
                 muted,
@@ -583,7 +631,11 @@ impl FlyoutState {
                 },
             )
         } else {
-            ("Offline", argb(255, 248, 113, 113), argb(30, 239, 68, 68))
+            (
+                "Offline",
+                if light { 0xffb91c1c } else { 0xfff87171 },
+                argb(30, 239, 68, 68),
+            )
         };
         let pill_w = 78.0 * s;
         let pill_h = 22.0 * s;
@@ -616,7 +668,7 @@ impl FlyoutState {
             128.0 * s,
             42.0 * s,
             "Segoe UI Variable Display",
-            34.0 * s,
+            37.0 * s,
             true,
             fg,
             0,
@@ -624,7 +676,7 @@ impl FlyoutState {
 
         // Right column: Voltage + live Polling/DPI badge
         if mv > 0 {
-            let v_str = format!("{:.2} V  ({} mV)", mv as f64 / 1000.0, mv);
+            let v_str = format!("{:.3} V", mv as f64 / 1000.0);
             canvas.draw_text(
                 &v_str,
                 ix + 132.0 * s,
@@ -669,51 +721,31 @@ impl FlyoutState {
                 chip_w,
                 chip_h,
                 "Segoe UI Semibold",
-                10.6 * s,
+                11.0 * s,
                 false,
                 muted,
                 1,
             );
         }
 
-        // Smooth glowing gradient progress bar
         let bar_x = ix + 14.0 * s;
-        let bar_y = hero_y + 90.0 * s;
+        let bar_y = hero_y + 92.0 * s;
         let bar_w = iw - 28.0 * s;
-        let bar_h = 9.0 * s;
-        canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 4.5 * s, pill_track);
-
-        let (accent_c1, accent_c2, accent_glow) = if charging || pct > 45 || pct < 0 {
-            (
-                argb(255, 16, 185, 129),
-                argb(255, 52, 211, 153),
-                argb(46, 52, 211, 153),
-            )
+        let bar_h = 6.0 * s;
+        canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3.0 * s, pill_track);
+        let success = if light { 0xff00835d } else { 0xff34d399 };
+        let warning = if light { 0xffb45309 } else { 0xfffbbf24 };
+        let danger = if light { 0xffb91c1c } else { 0xfff87171 };
+        let accent_c2 = if charging || !(0..=45).contains(&pct) {
+            success
         } else if pct > self.settings.low_alert_threshold {
-            (
-                argb(255, 245, 158, 11),
-                argb(255, 251, 191, 36),
-                argb(46, 251, 191, 36),
-            )
+            warning
         } else {
-            (
-                argb(255, 239, 68, 68),
-                argb(255, 248, 113, 113),
-                argb(48, 248, 113, 113),
-            )
+            danger
         };
-
         if pct > 0 {
-            let fw = (bar_w * (pct.clamp(0, 100) as f32 / 100.0)).max(9.0 * s);
-            canvas.fill_rounded_rect(
-                bar_x - 1.0 * s,
-                bar_y - 2.0 * s,
-                fw + 2.0 * s,
-                bar_h + 4.0 * s,
-                6.5 * s,
-                accent_glow,
-            );
-            canvas.fill_rounded_rect_grad(bar_x, bar_y, fw, bar_h, 4.5 * s, accent_c1, accent_c2, false);
+            let fw = (bar_w * pct as f32 / 100.0).max(bar_h);
+            canvas.fill_rounded_rect(bar_x, bar_y, fw, bar_h, 3.0 * s, accent_c2);
         }
 
         // Estimate timer + Since Charge / Raw USB note
@@ -730,7 +762,7 @@ impl FlyoutState {
             iw * 0.54,
             18.0 * s,
             "Segoe UI Semibold",
-            11.4 * s,
+            12.0 * s,
             false,
             if charging {
                 argb(255, 74, 222, 128)
@@ -747,7 +779,7 @@ impl FlyoutState {
                 iw * 0.54 - 14.0 * s,
                 18.0 * s,
                 "Segoe UI",
-                10.6 * s,
+                11.0 * s,
                 false,
                 muted,
                 2,
@@ -756,421 +788,517 @@ impl FlyoutState {
 
         // Mini 24h Sparkline Graph inside Hero Card
         let chart_x = ix + 14.0 * s;
-        let chart_y = hero_y + 131.0 * s;
+        let chart_y = hero_y + 133.0 * s;
         let chart_w = iw - 28.0 * s;
-        let chart_h = 54.0 * s;
+        let chart_h = 79.0 * s;
         self.draw_sparkline(
-            &canvas,
-            chart_x,
-            chart_y,
-            chart_w,
-            chart_h,
-            pct,
-            accent_c2,
-            light,
-            pill_track,
-            muted,
+            &canvas, chart_x, chart_y, chart_w, chart_h, pct, accent_c2, light, pill_track, muted,
         );
 
         // ── 2. DPI STAGE SWITCHER + CUSTOM DPI STEP EDITOR CARD ─────────────────
-        let dpi_card_y = hero_y + hero_h + 10.0 * s;
-        let dpi_card_h = 76.0 * s;
-        canvas.fill_rounded_rect(ix, dpi_card_y, iw, dpi_card_h, 12.0 * s, card_bg);
-        canvas.draw_rounded_rect(ix, dpi_card_y, iw, dpi_card_h, 12.0 * s, card_border, 1.0);
-
-        let dpi_y = dpi_card_y + 6.0 * s;
-        let dpi_h = 30.0 * s;
-        canvas.draw_text(
-            "DPI",
-            ix + 10.0 * s,
-            dpi_y,
-            34.0 * s,
-            dpi_h,
-            "Segoe UI Semibold",
-            11.8 * s,
-            false,
-            muted,
-            0,
-        );
-        let default_stages = [400u32, 800, 1600, 3200];
-        let (stages_slice, active_stage): (&[u32], usize) = match self.reading.as_ref() {
-            Some(r) if !r.dpi_stages.is_empty() => (&r.dpi_stages, r.dpi_stage_idx),
-            _ => (&default_stages, 99),
-        };
-        let dpi_items: Vec<(String, FlyoutAction, bool)> = stages_slice
-            .iter()
-            .take(6)
-            .enumerate()
-            .map(|(i, &val)| (val.to_string(), FlyoutAction::SetDpiStage(i), i == active_stage))
-            .collect();
-        self.draw_segmented_bar(
-            &canvas,
-            ix + 46.0 * s,
-            dpi_y,
-            iw - 52.0 * s,
-            dpi_h,
-            &dpi_items,
-            light,
-            pill_track,
-            card_border,
-            fg,
-            muted,
-        );
-
-        // Second row inside DPI card: custom value editor (-100 / -50 / active DPI / +50 / +100)
-        let edit_y = dpi_y + dpi_h + 6.0 * s;
-        let edit_h = 28.0 * s;
-        let btn_w = 46.0 * s;
-        let gap_b = 5.0 * s;
-        let x0 = ix + 8.0 * s;
-        self.draw_glass_button(
-            &canvas,
-            x0,
-            edit_y,
-            btn_w,
-            edit_h,
-            7.5 * s,
-            "-100",
-            11.0 * s,
-            FlyoutAction::AdjustDpi(-100),
-            false,
-            false,
-            light,
-            fg,
-            card_border,
-        );
-        self.draw_glass_button(
-            &canvas,
-            x0 + btn_w + gap_b,
-            edit_y,
-            btn_w,
-            edit_h,
-            7.5 * s,
-            "-50",
-            11.0 * s,
-            FlyoutAction::AdjustDpi(-50),
-            false,
-            false,
-            light,
-            fg,
-            card_border,
-        );
-
-        let rx1 = ix + iw - 8.0 * s - btn_w;
-        let rx0 = rx1 - gap_b - btn_w;
-        self.draw_glass_button(
-            &canvas,
-            rx0,
-            edit_y,
-            btn_w,
-            edit_h,
-            7.5 * s,
-            "+50",
-            11.0 * s,
-            FlyoutAction::AdjustDpi(50),
-            false,
-            false,
-            light,
-            fg,
-            card_border,
-        );
-        self.draw_glass_button(
-            &canvas,
-            rx1,
-            edit_y,
-            btn_w,
-            edit_h,
-            7.5 * s,
-            "+100",
-            11.0 * s,
-            FlyoutAction::AdjustDpi(100),
-            false,
-            false,
-            light,
-            fg,
-            card_border,
-        );
-
-        let mid_x = x0 + (btn_w + gap_b) * 2.0;
-        let mid_w = (rx0 - gap_b - mid_x).max(40.0 * s);
-        let cur_dpi_txt = if dpi > 0 {
-            format!("{} DPI", dpi)
-        } else {
-            "-- DPI".to_string()
-        };
-        canvas.draw_text(
-            &cur_dpi_txt,
-            mid_x,
-            edit_y,
-            mid_w,
-            edit_h,
-            "Segoe UI Semibold",
-            12.2 * s,
-            false,
-            fg,
-            1,
-        );
-
-        // ── 3. HARDWARE POLLING RATE SWITCHER ───────────────────────────────────
-        let poll_y = dpi_card_y + dpi_card_h + 10.0 * s;
-        let poll_h = 34.0 * s;
-        canvas.draw_text(
-            "Polling",
-            ix + 4.0 * s,
-            poll_y,
-            56.0 * s,
-            poll_h,
-            "Segoe UI",
-            12.0 * s,
-            false,
-            muted,
-            0,
-        );
-        let poll_items: Vec<(String, FlyoutAction, bool)> = if is_1k_dongle {
-            vec![
-                ("125".to_string(), FlyoutAction::SetPollingHz(125), hz == 125),
-                ("250".to_string(), FlyoutAction::SetPollingHz(250), hz == 250),
-                ("500".to_string(), FlyoutAction::SetPollingHz(500), hz == 500),
-                ("1K".to_string(), FlyoutAction::SetPollingHz(1000), hz == 1000),
-            ]
-        } else {
-            vec![
-                ("1K".to_string(), FlyoutAction::SetPollingHz(1000), hz == 1000),
-                ("2K".to_string(), FlyoutAction::SetPollingHz(2000), hz == 2000),
-                ("4K".to_string(), FlyoutAction::SetPollingHz(4000), hz == 4000),
-                ("8K".to_string(), FlyoutAction::SetPollingHz(8000), hz == 8000),
-            ]
-        };
-        self.draw_segmented_bar(
-            &canvas,
-            ix + 62.0 * s,
-            poll_y,
-            iw - 62.0 * s,
-            poll_h,
-            &poll_items,
-            light,
-            pill_track,
-            card_border,
-            fg,
-            muted,
-        );
-
-        // ── 4. SEGMENTED DEVICE PILL BAR ────────────────────────────────────────
-        let seg_y = poll_y + poll_h + 10.0 * s;
-        let seg_h = 34.0 * s;
-        let mut dev_items: Vec<(String, FlyoutAction, bool)> = vec![(
-            "Auto".to_string(),
-            FlyoutAction::SelectDevice(0),
-            self.settings.preferred_device.is_empty(),
-        )];
-        for (i, d) in self.devices.iter().take(3).enumerate() {
-            dev_items.push((
-                d.short_label.clone(),
-                FlyoutAction::SelectDevice(i + 1),
-                self.settings.preferred_device.eq_ignore_ascii_case(&d.key),
-            ));
-        }
-        self.draw_segmented_bar(
-            &canvas,
+        let tabs_y = hero_y + hero_h + 12.0 * s;
+        let panel_y = tabs_y + 46.0 * s;
+        let tabs = [("Mouse", false), ("Settings", true)];
+        canvas.draw_line(
             ix,
-            seg_y,
-            iw,
-            seg_h,
-            &dev_items,
-            light,
-            pill_track,
+            tabs_y + 34.0 * s,
+            ix + iw,
+            tabs_y + 34.0 * s,
             card_border,
-            fg,
-            muted,
+            1.0,
         );
-
-        // ── 3. TRAY ICON STYLE SEGMENTED BAR ────────────────────────────────────
-        let style_y = seg_y + seg_h + 10.0 * s;
-        let style_h = 34.0 * s;
-        let style_items = vec![
-            (
-                "Number + Bar".to_string(),
-                FlyoutAction::SetTrayStyle(0),
-                self.settings.tray_style == 0,
-            ),
-            (
-                "Battery Icon".to_string(),
-                FlyoutAction::SetTrayStyle(1),
-                self.settings.tray_style == 1,
-            ),
-        ];
-        self.draw_segmented_bar(
-            &canvas,
-            ix,
-            style_y,
-            iw,
-            style_h,
-            &style_items,
-            light,
-            pill_track,
-            card_border,
-            fg,
-            muted,
-        );
-
-        // ── 4. CUSTOM LOW-ALERT THRESHOLD BAR ───────────────────────────────────
-        let thr_y = style_y + style_h + 10.0 * s;
-        let thr_h = 34.0 * s;
-        canvas.draw_text(
-            "Low alert at",
-            ix + 4.0 * s,
-            thr_y,
-            92.0 * s,
-            thr_h,
-            "Segoe UI",
-            12.0 * s,
-            false,
-            muted,
-            0,
-        );
-        let thr_items = vec![
-            (
-                "15%".to_string(),
-                FlyoutAction::SetThreshold(15),
-                self.settings.low_alert_threshold == 15,
-            ),
-            (
-                "20%".to_string(),
-                FlyoutAction::SetThreshold(20),
-                self.settings.low_alert_threshold == 20,
-            ),
-            (
-                "25%".to_string(),
-                FlyoutAction::SetThreshold(25),
-                self.settings.low_alert_threshold == 25,
-            ),
-            (
-                "30%".to_string(),
-                FlyoutAction::SetThreshold(30),
-                self.settings.low_alert_threshold == 30,
-            ),
-        ];
-        self.draw_segmented_bar(
-            &canvas,
-            ix + 96.0 * s,
-            thr_y,
-            iw - 96.0 * s,
-            thr_h,
-            &thr_items,
-            light,
-            pill_track,
-            card_border,
-            fg,
-            muted,
-        );
-
-        // ── 5. MODERN TOGGLE ROWS CARD ──────────────────────────────────────────
-        let tog_y = thr_y + thr_h + 10.0 * s;
-        let row_h = 34.0 * s;
-        let tog_h = row_h * 4.0 + 4.0 * s;
-        canvas.fill_rounded_rect(ix, tog_y, iw, tog_h, 12.0 * s, card_bg);
-        canvas.draw_rounded_rect(ix, tog_y, iw, tog_h, 12.0 * s, card_border, 1.0);
-
-        let alert_label = format!(
-            "Battery alerts (≤ {}% & 100%)",
-            self.settings.low_alert_threshold
-        );
-        let toggles = [
-            (
-                "Dark backdrop (clear taskbar)".to_string(),
-                self.toggle_backdrop_t,
-                FlyoutAction::ToggleBackdrop,
-            ),
-            (
-                "Color-coded battery fill".to_string(),
-                self.toggle_color_t,
-                FlyoutAction::ToggleColor,
-            ),
-            (alert_label, self.toggle_alerts_t, FlyoutAction::ToggleAlerts),
-            (
-                "Start with Windows".to_string(),
-                self.toggle_startup_t,
-                FlyoutAction::ToggleStartup,
-            ),
-        ];
-
-        for (i, (label, anim_t, act)) in toggles.iter().enumerate() {
-            let ry = tog_y + 2.0 * s + row_h * (i as f32);
-            if self.hovered == *act {
-                canvas.fill_rounded_rect(
-                    ix + 4.0 * s,
-                    ry + 1.0 * s,
-                    iw - 8.0 * s,
-                    row_h - 2.0 * s,
-                    8.0 * s,
-                    if light {
-                        argb(14, 15, 23, 42)
-                    } else {
-                        argb(16, 255, 255, 255)
-                    },
-                );
-            }
-
+        for (i, (label, settings)) in tabs.iter().enumerate() {
+            let x = ix + i as f32 * iw * 0.5;
+            let active = self.settings_tab == *settings;
+            let action = FlyoutAction::ShowSettings(*settings);
             canvas.draw_text(
                 label,
-                ix + 14.0 * s,
-                ry,
-                iw - 76.0 * s,
-                row_h,
-                "Segoe UI",
-                12.5 * s,
+                x,
+                tabs_y,
+                iw * 0.5,
+                32.0 * s,
+                "Segoe UI Semibold",
+                13.0 * s,
                 false,
-                fg,
-                0,
+                if active || self.hovered == action {
+                    fg
+                } else {
+                    muted
+                },
+                1,
             );
-
-            let sw = 36.0 * s;
-            let sh = 20.0 * s;
-            let sx = ix + iw - sw - 14.0 * s;
-            let sy = ry + (row_h - sh) * 0.5;
-            let track_r = lerp(if light { 195.0 } else { 62.0 }, 24.0, *anim_t) as u8;
-            let track_g = lerp(if light { 200.0 } else { 66.0 }, 196.0, *anim_t) as u8;
-            let track_b = lerp(if light { 210.0 } else { 78.0 }, 138.0, *anim_t) as u8;
-            canvas.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, argb(255, track_r, track_g, track_b));
-
-            let knob_d = 14.0 * s;
-            let knob_x = lerp(sx + 3.0 * s, sx + sw - knob_d - 3.0 * s, *anim_t);
-            let knob_y = sy + (sh - knob_d) * 0.5;
-            canvas.fill_ellipse(knob_x, knob_y, knob_d, knob_d, argb(255, 255, 255, 255));
-
-            if i < 3 {
-                canvas.draw_line(
-                    ix + 14.0 * s,
-                    ry + row_h,
-                    ix + iw - 14.0 * s,
-                    ry + row_h,
-                    if light {
-                        argb(16, 15, 23, 42)
-                    } else {
-                        argb(14, 255, 255, 255)
-                    },
-                    1.0,
-                );
+            if active {
+                canvas.fill_rounded_rect(x, tabs_y + 33.0 * s, iw * 0.5, 2.0 * s, s, fg);
             }
-
             self.zones.push(HitZone {
-                x: ix + 4.0 * s,
-                y: ry,
-                w: iw - 8.0 * s,
-                h: row_h,
-                action: *act,
+                x,
+                y: tabs_y,
+                w: iw * 0.5,
+                h: 34.0 * s,
+                action,
             });
         }
+        if !self.settings_tab {
+            let dpi_card_y = panel_y;
+            let dpi_card_h = 76.0 * s;
+            canvas.fill_rounded_rect(ix, dpi_card_y, iw, dpi_card_h, 12.0 * s, card_bg);
+            canvas.draw_rounded_rect(ix, dpi_card_y, iw, dpi_card_h, 12.0 * s, card_border, 1.0);
 
-        // ── 6. OPTIONAL UPDATE BANNER + FOOTER ACTIONS ──────────────────────────
-        let mut foot_y = tog_y + tog_h + 12.0 * s;
+            let dpi_y = dpi_card_y + 6.0 * s;
+            let dpi_h = 30.0 * s;
+            canvas.draw_text(
+                "DPI",
+                ix + 10.0 * s,
+                dpi_y,
+                34.0 * s,
+                dpi_h,
+                "Segoe UI Semibold",
+                11.8 * s,
+                false,
+                muted,
+                0,
+            );
+            let default_stages = [];
+            let (stages_slice, active_stage): (&[u32], usize) = match self.reading.as_ref() {
+                Some(r) if !r.dpi_stages.is_empty() => (&r.dpi_stages, r.dpi_stage_idx),
+                _ => (&default_stages, 99),
+            };
+            let dpi_enabled = awake && !stages_slice.is_empty();
+            let dpi_items: Vec<(String, FlyoutAction, bool)> = stages_slice
+                .iter()
+                .take(6)
+                .enumerate()
+                .map(|(i, &val)| {
+                    (
+                        val.to_string(),
+                        FlyoutAction::SetDpiStage(i),
+                        i == active_stage,
+                    )
+                })
+                .collect();
+            if !dpi_enabled {
+                canvas.draw_text(
+                    if awake {
+                        "Unavailable"
+                    } else {
+                        "Connect to adjust"
+                    },
+                    ix + 46.0 * s,
+                    dpi_y,
+                    iw - 52.0 * s,
+                    dpi_h,
+                    "Segoe UI",
+                    12.0 * s,
+                    false,
+                    fg,
+                    1,
+                );
+            } else {
+                self.draw_segmented_bar(
+                    &canvas,
+                    ix + 46.0 * s,
+                    dpi_y,
+                    iw - 52.0 * s,
+                    dpi_h,
+                    &dpi_items,
+                    light,
+                    pill_track,
+                    card_border,
+                    fg,
+                    muted,
+                );
+            }
+            // Second row inside DPI card: custom value editor (-100 / -50 / active DPI / +50 / +100)
+            let edit_y = dpi_y + dpi_h + 6.0 * s;
+            let edit_h = 28.0 * s;
+            let btn_w = 46.0 * s;
+            let gap_b = 5.0 * s;
+            let x0 = ix + 8.0 * s;
+            self.draw_glass_button(
+                &canvas,
+                x0,
+                edit_y,
+                btn_w,
+                edit_h,
+                7.5 * s,
+                "-100",
+                11.0 * s,
+                FlyoutAction::AdjustDpi(-100),
+                false,
+                false,
+                light,
+                fg,
+                card_border,
+            );
+            self.draw_glass_button(
+                &canvas,
+                x0 + btn_w + gap_b,
+                edit_y,
+                btn_w,
+                edit_h,
+                7.5 * s,
+                "-50",
+                11.0 * s,
+                FlyoutAction::AdjustDpi(-50),
+                false,
+                false,
+                light,
+                fg,
+                card_border,
+            );
+
+            let rx1 = ix + iw - 8.0 * s - btn_w;
+            let rx0 = rx1 - gap_b - btn_w;
+            self.draw_glass_button(
+                &canvas,
+                rx0,
+                edit_y,
+                btn_w,
+                edit_h,
+                7.5 * s,
+                "+50",
+                11.0 * s,
+                FlyoutAction::AdjustDpi(50),
+                false,
+                false,
+                light,
+                fg,
+                card_border,
+            );
+            self.draw_glass_button(
+                &canvas,
+                rx1,
+                edit_y,
+                btn_w,
+                edit_h,
+                7.5 * s,
+                "+100",
+                11.0 * s,
+                FlyoutAction::AdjustDpi(100),
+                false,
+                false,
+                light,
+                fg,
+                card_border,
+            );
+
+            let mid_x = x0 + (btn_w + gap_b) * 2.0;
+            let mid_w = (rx0 - gap_b - mid_x).max(40.0 * s);
+            let cur_dpi_txt = if dpi > 0 {
+                format!("{} DPI", dpi)
+            } else {
+                "-- DPI".to_string()
+            };
+            canvas.draw_text(
+                &cur_dpi_txt,
+                mid_x,
+                edit_y,
+                mid_w,
+                edit_h,
+                "Segoe UI Semibold",
+                12.2 * s,
+                false,
+                fg,
+                1,
+            );
+
+            // ── 3. HARDWARE POLLING RATE SWITCHER ───────────────────────────────────
+            let poll_y = dpi_card_y + dpi_card_h + 10.0 * s;
+            let poll_h = 34.0 * s;
+            canvas.draw_text(
+                "Polling",
+                ix + 4.0 * s,
+                poll_y,
+                56.0 * s,
+                poll_h,
+                "Segoe UI",
+                12.0 * s,
+                false,
+                muted,
+                0,
+            );
+            let poll_items: Vec<(String, FlyoutAction, bool)> = if is_1k_dongle {
+                vec![
+                    (
+                        "125".to_string(),
+                        FlyoutAction::SetPollingHz(125),
+                        hz == 125,
+                    ),
+                    (
+                        "250".to_string(),
+                        FlyoutAction::SetPollingHz(250),
+                        hz == 250,
+                    ),
+                    (
+                        "500".to_string(),
+                        FlyoutAction::SetPollingHz(500),
+                        hz == 500,
+                    ),
+                    (
+                        "1K".to_string(),
+                        FlyoutAction::SetPollingHz(1000),
+                        hz == 1000,
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "1K".to_string(),
+                        FlyoutAction::SetPollingHz(1000),
+                        hz == 1000,
+                    ),
+                    (
+                        "2K".to_string(),
+                        FlyoutAction::SetPollingHz(2000),
+                        hz == 2000,
+                    ),
+                    (
+                        "4K".to_string(),
+                        FlyoutAction::SetPollingHz(4000),
+                        hz == 4000,
+                    ),
+                    (
+                        "8K".to_string(),
+                        FlyoutAction::SetPollingHz(8000),
+                        hz == 8000,
+                    ),
+                ]
+            };
+            self.draw_segmented_bar(
+                &canvas,
+                ix + 62.0 * s,
+                poll_y,
+                iw - 62.0 * s,
+                poll_h,
+                &poll_items,
+                light,
+                pill_track,
+                card_border,
+                fg,
+                muted,
+            );
+
+            // ── 4. SEGMENTED DEVICE PILL BAR ────────────────────────────────────────
+            if !dpi_enabled || !awake || hz == 0 {
+                self.zones.retain(|z| match z.action {
+                    FlyoutAction::SetDpiStage(_) | FlyoutAction::AdjustDpi(_) => dpi_enabled,
+                    FlyoutAction::SetPollingHz(_) => awake && hz > 0,
+                    _ => true,
+                });
+                let dim = if light {
+                    argb(90, 245, 245, 245)
+                } else {
+                    argb(85, 15, 16, 20)
+                };
+                if !dpi_enabled {
+                    canvas.fill_rounded_rect(ix, dpi_card_y, iw, dpi_card_h, 12.0 * s, dim);
+                }
+                if !awake || hz == 0 {
+                    canvas.fill_rounded_rect(ix, poll_y, iw, poll_h, 10.0 * s, dim);
+                }
+            }
+            let thr_y = poll_y + poll_h + 10.0 * s;
+            let thr_h = 34.0 * s;
+            canvas.draw_text(
+                "Low battery",
+                ix + 4.0 * s,
+                thr_y,
+                92.0 * s,
+                thr_h,
+                "Segoe UI",
+                12.0 * s,
+                false,
+                muted,
+                0,
+            );
+            let thr_items = vec![
+                (
+                    "15%".to_string(),
+                    FlyoutAction::SetThreshold(15),
+                    self.settings.low_alert_threshold == 15,
+                ),
+                (
+                    "20%".to_string(),
+                    FlyoutAction::SetThreshold(20),
+                    self.settings.low_alert_threshold == 20,
+                ),
+                (
+                    "25%".to_string(),
+                    FlyoutAction::SetThreshold(25),
+                    self.settings.low_alert_threshold == 25,
+                ),
+                (
+                    "30%".to_string(),
+                    FlyoutAction::SetThreshold(30),
+                    self.settings.low_alert_threshold == 30,
+                ),
+            ];
+            self.draw_segmented_bar(
+                &canvas,
+                ix + 96.0 * s,
+                thr_y,
+                iw - 96.0 * s,
+                thr_h,
+                &thr_items,
+                light,
+                pill_track,
+                card_border,
+                fg,
+                muted,
+            );
+
+        // ── 5. MODERN TOGGLE ROWS CARD ──────────────────────────────────────────
+        } else {
+            let style_y = panel_y;
+            let style_h = 34.0 * s;
+            let style_items = vec![
+                (
+                    "Number + bar".to_string(),
+                    FlyoutAction::SetTrayStyle(0),
+                    self.settings.tray_style == 0,
+                ),
+                (
+                    "Battery icon".to_string(),
+                    FlyoutAction::SetTrayStyle(1),
+                    self.settings.tray_style == 1,
+                ),
+            ];
+            self.draw_segmented_bar(
+                &canvas,
+                ix,
+                style_y,
+                iw,
+                style_h,
+                &style_items,
+                light,
+                pill_track,
+                card_border,
+                fg,
+                muted,
+            );
+
+            let tog_y = style_y + style_h + 10.0 * s;
+            let row_h = 29.0 * s;
+            let tog_h = row_h * 4.0 + 4.0 * s;
+            canvas.fill_rounded_rect(ix, tog_y, iw, tog_h, 12.0 * s, card_bg);
+            canvas.draw_rounded_rect(ix, tog_y, iw, tog_h, 12.0 * s, card_border, 1.0);
+
+            let alert_label = format!(
+                "Battery alerts (≤ {}% & 100%)",
+                self.settings.low_alert_threshold
+            );
+            let toggles = [
+                (
+                    "Taskbar backdrop".to_string(),
+                    self.toggle_backdrop_t,
+                    FlyoutAction::ToggleBackdrop,
+                ),
+                (
+                    "Battery colors".to_string(),
+                    self.toggle_color_t,
+                    FlyoutAction::ToggleColor,
+                ),
+                (
+                    alert_label,
+                    self.toggle_alerts_t,
+                    FlyoutAction::ToggleAlerts,
+                ),
+                (
+                    "Start with Windows".to_string(),
+                    self.toggle_startup_t,
+                    FlyoutAction::ToggleStartup,
+                ),
+            ];
+
+            for (i, (label, anim_t, act)) in toggles.iter().enumerate() {
+                let ry = tog_y + 2.0 * s + row_h * (i as f32);
+                if self.hovered == *act {
+                    canvas.fill_rounded_rect(
+                        ix + 4.0 * s,
+                        ry + 1.0 * s,
+                        iw - 8.0 * s,
+                        row_h - 2.0 * s,
+                        8.0 * s,
+                        if light {
+                            argb(14, 15, 23, 42)
+                        } else {
+                            argb(16, 255, 255, 255)
+                        },
+                    );
+                }
+
+                canvas.draw_text(
+                    label,
+                    ix + 14.0 * s,
+                    ry,
+                    iw - 76.0 * s,
+                    row_h,
+                    "Segoe UI",
+                    12.5 * s,
+                    false,
+                    fg,
+                    0,
+                );
+
+                let sw = 32.0 * s;
+                let sh = 18.0 * s;
+                let sx = ix + iw - sw - 14.0 * s;
+                let sy = ry + (row_h - sh) * 0.5;
+                let off = if light { 215.0 } else { 62.0 };
+                let on = if light { 24.0 } else { 244.0 };
+                let track = lerp(off, on, *anim_t) as u8;
+                canvas.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, argb(255, track, track, track));
+                let knob_d = 14.0 * s;
+                let knob_x = lerp(sx + 2.0 * s, sx + sw - knob_d - 2.0 * s, *anim_t);
+                let knob_y = sy + (sh - knob_d) * 0.5;
+                canvas.fill_ellipse(
+                    knob_x,
+                    knob_y,
+                    knob_d,
+                    knob_d,
+                    if light { 0xffffffff } else { 0xff18181b },
+                );
+
+                if i < 3 {
+                    canvas.draw_line(
+                        ix + 14.0 * s,
+                        ry + row_h,
+                        ix + iw - 14.0 * s,
+                        ry + row_h,
+                        if light {
+                            argb(16, 15, 23, 42)
+                        } else {
+                            argb(14, 255, 255, 255)
+                        },
+                        1.0,
+                    );
+                }
+
+                self.zones.push(HitZone {
+                    x: ix + 4.0 * s,
+                    y: ry,
+                    w: iw - 8.0 * s,
+                    h: row_h,
+                    action: *act,
+                });
+            }
+
+            // ── 6. OPTIONAL UPDATE BANNER + FOOTER ACTIONS ──────────────────────────
+        }
+        let mut foot_y = panel_y + 176.0 * s;
         if let Some(tag) = self.update_tag.clone() {
             let upd_h = 34.0 * s;
             let upd_label = format!("Update {} available  ↗", tag);
             let hovered = self.hovered == FlyoutAction::OpenUpdate;
             let pressed = self.pressed == FlyoutAction::OpenUpdate;
             let bg = argb(
-                if pressed { 74 } else if hovered { 58 } else { 40 },
+                if pressed {
+                    74
+                } else if hovered {
+                    58
+                } else {
+                    40
+                },
                 56,
                 189,
                 248,
@@ -1181,15 +1309,7 @@ impl FlyoutState {
                 argb(255, 125, 211, 252)
             };
             canvas.fill_rounded_rect(ix, foot_y, iw, upd_h, 10.0 * s, bg);
-            canvas.draw_rounded_rect(
-                ix,
-                foot_y,
-                iw,
-                upd_h,
-                10.0 * s,
-                argb(72, 56, 189, 248),
-                1.0,
-            );
+            canvas.draw_rounded_rect(ix, foot_y, iw, upd_h, 10.0 * s, argb(72, 56, 189, 248), 1.0);
             canvas.draw_text(
                 &upd_label,
                 ix,
@@ -1223,7 +1343,7 @@ impl FlyoutState {
             ref_w,
             foot_h,
             10.0 * s,
-            "Refresh Now",
+            "Refresh",
             12.5 * s,
             FlyoutAction::Refresh,
             true,
@@ -1274,9 +1394,9 @@ impl FlyoutState {
         canvas.fill_rounded_rect(x, y, w, h, 8.0 * s, track_bg);
 
         let gx = x + 8.0 * s;
-        let gy = y + 14.0 * s;
+        let gy = y + 21.0 * s;
         let gw = w - 16.0 * s;
-        let gh = h - 20.0 * s;
+        let gh = h - 28.0 * s;
 
         // Subtle mid gridline (50%)
         let grid_col = if light {
@@ -1284,17 +1404,19 @@ impl FlyoutState {
         } else {
             argb(16, 255, 255, 255)
         };
-        canvas.draw_line(gx, gy + gh * 0.5, gx + gw, gy + gh * 0.5, grid_col, 1.0);
+        if !self.sparkline.is_empty() {
+            canvas.draw_line(gx, gy + gh * 0.5, gx + gw, gy + gh * 0.5, grid_col, 1.0);
+        }
 
         // Header micro-labels
         canvas.draw_text(
-            "24h battery history",
+            "Battery history  ·  24h",
             gx,
             y + 2.0 * s,
             gw * 0.65,
             12.0 * s,
             "Segoe UI",
-            9.5 * s,
+            11.0 * s,
             false,
             muted,
             0,
@@ -1324,16 +1446,15 @@ impl FlyoutState {
                 gw * 0.5,
                 12.0 * s,
                 "Segoe UI",
-                9.5 * s,
+                11.0 * s,
                 false,
                 muted,
                 2,
             );
-        } else if cur_pct >= 0 {
+        } else if cur_pct >= 0 && !self.sparkline.is_empty() {
             let fy = (cur_pct.clamp(0, 100) as f32) / 100.0;
             let py = gy + (1.0 - fy) * gh;
-            pts.push(PointF { x: gx, y: py });
-            pts.push(PointF { x: gx + gw, y: py });
+            canvas.fill_ellipse(gx + gw - 2.0 * s, py - 2.0 * s, 4.0 * s, 4.0 * s, line_col);
             canvas.draw_text(
                 "Tracking...",
                 gx + gw * 0.5,
@@ -1341,13 +1462,27 @@ impl FlyoutState {
                 gw * 0.5,
                 12.0 * s,
                 "Segoe UI",
-                9.5 * s,
+                11.0 * s,
                 false,
                 muted,
                 2,
             );
         }
 
+        if self.sparkline.is_empty() {
+            canvas.draw_text(
+                "No recent readings",
+                gx,
+                gy,
+                gw,
+                gh,
+                "Segoe UI",
+                11.5 * s,
+                false,
+                muted,
+                1,
+            );
+        }
         if pts.len() >= 2 {
             // Soft area fill under curve
             let mut poly = Vec::with_capacity(pts.len() + 2);
@@ -1415,7 +1550,7 @@ impl FlyoutState {
                 let sel_bg = if light {
                     argb(245, 255, 255, 255)
                 } else {
-                    argb(42, 255, 255, 255)
+                    argb(255, 63, 63, 70)
                 };
                 canvas.fill_rounded_rect(ox, oy, item_w, oh, 7.5 * s, sel_bg);
                 canvas.draw_rounded_rect(ox, oy, item_w, oh, 7.5 * s, card_border, 1.0);
@@ -1482,25 +1617,22 @@ impl FlyoutState {
         let pressed = self.pressed == act;
 
         let (bg, txt) = if accent {
-            let a = if pressed {
-                72
-            } else if hovered {
-                56
-            } else {
-                38
-            };
-            (
-                argb(a, 16, 185, 129),
-                if light {
-                    argb(255, 6, 95, 70)
+            let color = if light {
+                if hovered {
+                    0xff363639
                 } else {
-                    argb(255, 110, 231, 183)
-                },
-            )
+                    0xff18181b
+                }
+            } else if hovered {
+                0xffdedee1
+            } else {
+                0xfffafafa
+            };
+            (color, if light { 0xffffffff } else { 0xff18181b })
         } else if danger && hovered {
             (
                 argb(if pressed { 65 } else { 44 }, 239, 68, 68),
-                argb(255, 252, 165, 165),
+                if light { 0xffb91c1c } else { 0xfffca5a5 },
             )
         } else {
             let bg = if light {
@@ -1534,20 +1666,19 @@ impl FlyoutState {
         };
 
         canvas.fill_rounded_rect(x, y, w, h, r, bg);
-        canvas.draw_rounded_rect(
+        canvas.draw_rounded_rect(x, y, w, h, r, if accent { bg } else { border }, 1.0);
+        canvas.draw_text(
+            label,
             x,
             y,
             w,
             h,
-            r,
-            if accent {
-                argb(60, 52, 211, 153)
-            } else {
-                border
-            },
-            1.0,
+            "Segoe UI Semibold",
+            font_px,
+            false,
+            txt,
+            1,
         );
-        canvas.draw_text(label, x, y, w, h, "Segoe UI Semibold", font_px, false, txt, 1);
 
         self.zones.push(HitZone {
             x,

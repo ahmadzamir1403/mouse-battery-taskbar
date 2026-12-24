@@ -13,8 +13,8 @@ const SUPPORTED_VIDS: [u16; 2] = [0x373B, 0x3554];
 #[derive(Clone, Debug)]
 pub struct DetectedDevice {
     pub key: String,
+    pub serial: Option<String>,
     pub product_name: String,
-    pub short_label: String,
     pub path: Vec<u16>,
 }
 
@@ -22,14 +22,14 @@ pub struct DetectedDevice {
 pub struct BatteryReading {
     pub device_key: String,
     pub product_name: String,
-    pub percent: i32,          // Smart calibrated display % (equals raw_percent when unplugged)
-    pub raw_percent: i32,      // Raw firmware % directly from mouse
+    pub percent: i32,     // Filtered firmware level
+    pub raw_percent: i32, // Raw firmware % directly from mouse
     pub charging: bool,
     pub voltage_mv: i32,
-    pub polling_hz: u32,       // Live polling rate in Hz (e.g. 1000, 2000, 4000, 8000), 0 if unknown
-    pub dpi: u32,              // Live active DPI (e.g. 800, 1600), 0 if unknown
-    pub dpi_stages: Vec<u32>,  // Onboard DPI stages read from mouse (e.g. [400, 800, 1600, 3200])
-    pub dpi_stage_idx: usize,  // Active 0-based DPI stage index
+    pub polling_hz: u32, // Live polling rate in Hz (e.g. 1000, 2000, 4000, 8000), 0 if unknown
+    pub dpi: u32,        // Live active DPI (e.g. 800, 1600), 0 if unknown
+    pub dpi_stages: Vec<u32>, // Onboard DPI stages read from mouse (e.g. [400, 800, 1600, 3200])
+    pub dpi_stage_idx: usize, // Active 0-based DPI stage index
     pub awake: bool,
     pub updated_epoch: u64,
 }
@@ -53,6 +53,13 @@ pub fn get_idle_seconds() -> f64 {
         let now = GetTickCount();
         now.wrapping_sub(lii.dwTime) as f64 / 1000.0
     }
+}
+
+// Stable local identifier. Keep raw HID paths and serials out of diagnostics.
+fn identity_hash(value: &str) -> u64 {
+    value.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    })
 }
 
 pub fn enumerate_devices() -> Vec<DetectedDevice> {
@@ -171,23 +178,49 @@ pub fn enumerate_devices() -> Vec<DetectedDevice> {
                 ) != 0
                 {
                     let len = prod_buf.iter().position(|&c| c == 0).unwrap_or(0);
-                    String::from_utf16_lossy(&prod_buf[..len]).trim().to_string()
+                    String::from_utf16_lossy(&prod_buf[..len])
+                        .trim()
+                        .to_string()
                 } else {
                     String::new()
                 };
 
-                let key = format!("{:04X}:{:04X}", attr.VendorID, attr.ProductID);
+                let mut serial_buf = [0u16; 128];
+                let serial = if HidD_GetSerialNumberString(handle, serial_buf.as_mut_ptr(), 256)
+                    != 0
+                {
+                    let n = serial_buf.iter().position(|&c| c == 0).unwrap_or(128);
+                    let value = String::from_utf16_lossy(&serial_buf[..n])
+                        .trim()
+                        .to_ascii_lowercase();
+                    (value.len() >= 6 && value.chars().any(|c| c != '0') && value != "1234567890")
+                        .then(|| {
+                            format!(
+                                "{:04X}:{:04X}@{:016x}",
+                                attr.VendorID,
+                                attr.ProductID,
+                                identity_hash(&value)
+                            )
+                        })
+                } else {
+                    None
+                };
+                let key = format!(
+                    "{:04X}:{:04X}#{:016x}",
+                    attr.VendorID,
+                    attr.ProductID,
+                    identity_hash(&path_str)
+                );
                 let product_name = if prod.is_empty() {
                     "Wireless Mouse".to_string()
                 } else {
                     prod
                 };
-                let short_label = make_short_label(&product_name);
 
                 devices.push(DetectedDevice {
                     key,
+                    serial,
                     product_name,
-                    short_label,
                     path: path_u16,
                 });
             }
@@ -204,7 +237,12 @@ pub fn enumerate_devices() -> Vec<DetectedDevice> {
             let low = d.product_name.to_ascii_lowercase();
             if low.contains("8k") && !low.contains("wired") {
                 0
-            } else if low.contains("4k") || low.contains("2k") || low.contains("1k") || low.contains("dongle") || low.contains("receiver") {
+            } else if low.contains("4k")
+                || low.contains("2k")
+                || low.contains("1k")
+                || low.contains("dongle")
+                || low.contains("receiver")
+            {
                 1
             } else {
                 2
@@ -213,78 +251,7 @@ pub fn enumerate_devices() -> Vec<DetectedDevice> {
         rank(a).cmp(&rank(b)).then_with(|| a.key.cmp(&b.key))
     });
 
-    // Ensure every device button has a unique readable label (never raw hex VID:PID)
-    let labels: Vec<String> = devices.iter().map(|d| d.short_label.clone()).collect();
-    let mut seen: Vec<(String, usize)> = Vec::new();
-    for (i, d) in devices.iter_mut().enumerate() {
-        let total = labels.iter().filter(|l| l.eq_ignore_ascii_case(&labels[i])).count();
-        if total > 1 {
-            let entry = if let Some(e) = seen.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(&labels[i])) {
-                e.1 += 1;
-                e.1
-            } else {
-                seen.push((labels[i].clone(), 1));
-                1
-            };
-            d.short_label = format!("{} {}", d.short_label, entry);
-        }
-    }
-
     devices
-}
-
-fn make_short_label(product: &str) -> String {
-    let low = product.to_ascii_lowercase();
-    if low.contains("wired") {
-        return "Wired".to_string();
-    }
-    if low.contains("8k") {
-        return "8K Dongle".to_string();
-    }
-    if low.contains("4k") {
-        return "4K Dongle".to_string();
-    }
-    if low.contains("2k") {
-        return "2K Dongle".to_string();
-    }
-    if low.contains("1k") {
-        return "1K Dongle".to_string();
-    }
-    if low.contains("usb") {
-        return "Wired".to_string();
-    }
-    if low.contains("dongle") || low.contains("receiver") || low.contains("2.4g") {
-        return "Wireless".to_string();
-    }
-
-    // Strip generic filler words and any parenthesized hardware IDs
-    let cleaned = product
-        .split('(')
-        .next()
-        .unwrap_or(product)
-        .trim();
-    let meaningful: Vec<&str> = cleaned
-        .split_whitespace()
-        .filter(|w| {
-            let wl = w.to_ascii_lowercase();
-            wl != "wireless" && wl != "gaming" && wl != "mouse"
-        })
-        .collect();
-
-    let candidate = if meaningful.is_empty() {
-        "Mouse".to_string()
-    } else if cleaned.chars().count() <= 12 {
-        cleaned.to_string()
-    } else {
-        meaningful.join(" ")
-    };
-
-    if candidate.chars().count() <= 12 {
-        candidate
-    } else {
-        let truncated: String = candidate.chars().take(11).collect();
-        format!("{}…", truncated.trim_end())
-    }
 }
 
 /// Zero-RF dongle-only check (cmd 0x03): reads the dongle's cached online flag in <2ms
@@ -334,6 +301,11 @@ pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryRead
         if let Some(online_resp) = send_and_read(handle, 0x03, 220) {
             if online_resp[1] == 0x03 && online_resp[2] == 0x00 {
                 dongle_online = online_resp[6] != 0;
+                let label = dev.product_name.to_ascii_lowercase();
+                if !dongle_online && (label.contains("dongle") || label.contains("receiver")) {
+                    CloseHandle(handle);
+                    return None;
+                }
             }
         }
 
@@ -365,7 +337,7 @@ pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryRead
         } else if (2500..=4600).contains(&mv_lit) {
             mv_lit
         } else {
-            mv_big
+            0
         };
 
         if pct > 100 || (pct == 0 && mv == 0) {

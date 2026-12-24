@@ -586,6 +586,7 @@ dyn_dll!(hid_dll, "hid.dll", {
     pub fn HidD_GetPreparsedData(HidDeviceObject: HANDLE, PreparsedData: *mut *mut c_void) -> u8;
     pub fn HidD_FreePreparsedData(PreparsedData: *mut c_void) -> u8;
     pub fn HidP_GetCaps(PreparsedData: *mut c_void, Capabilities: *mut HIDP_CAPS) -> i32;
+    pub fn HidD_GetSerialNumberString(HidDeviceObject: HANDLE, Buffer: *mut u16, BufferLength: DWORD) -> u8;
     pub fn HidD_GetProductString(HidDeviceObject: HANDLE, Buffer: *mut u16, BufferLength: DWORD) -> u8;
     pub fn HidD_SetOutputReport(HidDeviceObject: HANDLE, ReportBuffer: *const u8, ReportBufferLength: DWORD) -> u8;
     pub fn HidD_FlushQueue(HidDeviceObject: HANDLE) -> u8;

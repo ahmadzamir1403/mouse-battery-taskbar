@@ -234,7 +234,7 @@ fn main() {
                 let just_woke = prev_idle > 20.0 && idle < 4.0;
                 prev_idle = idle;
 
-                let optimal_interval_secs = if last_charging {
+                let optimal_interval_secs = if last_charging || routing.settling {
                     30.0
                 } else if (0..=20).contains(&last_pct) {
                     60.0
@@ -503,72 +503,58 @@ impl AppState {
                 );
             }
             let charge = &self.profiles.current().charge;
-            if !charge.anchored() {
-                return ("Charging via USB".into(), "Device reading".into());
-            }
-            let mins = (((100 - r.percent) as u64 * charge.seconds_per_point()).div_ceil(60)
-                as i32)
-                .max(1);
-            return (
-                format!("Est. {} to full", format_duration_mins(mins)),
-                if r.raw_percent != r.percent {
-                    "Estimated charge"
-                } else {
-                    "Charging via USB"
-                }
-                .to_string(),
-            );
+            let primary = match charge.seconds_left(now_epoch_secs()) {
+                Some(seconds) => format!(
+                    "Est. {} to full",
+                    format_duration_mins(seconds.div_ceil(60) as i32)
+                ),
+                None => "Calculating...".to_string(),
+            };
+            let label = if !charge.anchored() {
+                "Device reading"
+            } else if r.raw_percent != r.percent {
+                "Estimated charge"
+            } else {
+                "Charging via USB"
+            };
+            return (primary, label.into());
         }
 
-        // Discharging estimate using live polling rate prior or learned real-world drain rate
-        let hz = if r.polling_hz > 0 {
-            r.polling_hz
-        } else {
-            self.profiles.current().hz
-        };
-        let prior_rate = match hz {
-            7000..=10000 => 3.8f32,
-            3000..=6999 => 2.5f32,
-            1500..=2999 => 1.7f32,
-            750..=1499 => 0.9f32,
-            1..=749 => 0.6f32,
-            _ => {
-                if r.product_name.to_ascii_lowercase().contains("8k") {
-                    3.5f32
-                } else {
-                    0.9f32
-                }
-            }
-        };
-
-        let learned = self
-            .profiles
-            .current()
+        let profile = self.profiles.current();
+        let rate = profile
             .rates
-            .get(&hz)
-            .copied()
-            .unwrap_or(0.0);
-        let rate = if learned > 0.0 { learned } else { prior_rate };
-
-        let hours = (r.percent as f32 / rate).max(0.0);
-        let mins = (hours * 60.0).round() as i32;
-        let primary = format!("Est. {} left", format_duration_mins(mins));
-
+            .get(&r.polling_hz)
+            .and_then(|samples| samples.rate());
+        let primary = match rate {
+            Some(rate) if !profile.charge.settling() => {
+                let mins = r.percent as f64 * 60.0 / rate;
+                let step = if mins >= 180.0 {
+                    15.0
+                } else if mins >= 30.0 {
+                    5.0
+                } else {
+                    1.0
+                };
+                format!(
+                    "Est. {} left",
+                    format_duration_mins(((mins / step).round() * step) as i32)
+                )
+            }
+            _ => "Calculating...".to_string(),
+        };
         let now = now_epoch_secs();
-        let secondary = if self.profiles.current().last_full > 0
-            && now > self.profiles.current().last_full + 60
-        {
-            let since_mins = ((now - self.profiles.current().last_full) / 60) as i32;
+        let secondary = if profile.charge.settling() {
+            "Battery settling".to_string()
+        } else if profile.last_full > 0 && now.saturating_sub(profile.last_full) > 60 {
             format!(
                 "Since full: {}",
-                format_duration_mins(since_mins).trim_start_matches('~')
+                format_duration_mins(((now - profile.last_full) / 60) as i32)
+                    .trim_start_matches('~')
             )
-        } else if learned > 0.25 {
-            format!("~{:.1}%/hr (learned)", rate)
-        } else if hz > 0 {
-            format!("~{:.1}%/hr ({}Hz est.)", rate, hz)
+        } else if let Some(rate) = rate {
+            format!("~{rate:.1}%/hr")
         } else {
-            format!("~{:.1}%/hr", rate)
+            String::new()
         };
         (primary, secondary)
     }
@@ -787,23 +773,26 @@ impl AppState {
         }
 
         let (est, _) = self.compute_estimate();
-        let est_short = est.strip_prefix("Est. ").unwrap_or(&est);
+        let remaining = est
+            .strip_prefix("Est. ")
+            .map(|v| format!(" ({v})"))
+            .unwrap_or_default();
 
         if live.percent <= 10 && !self.profiles.current().warned_crit_10 {
             self.profiles.current_mut().warned_crit_10 = true;
             self.profiles.current_mut().warned_low = true;
             let title = format!("Mouse Battery Critical ({}%)", live.percent);
             let body = format!(
-                "{} is at {}% ({}). Plug in now to charge!",
-                name, live.percent, est_short
+                "{} is at {}%{}. Plug in now to charge!",
+                name, live.percent, remaining
             );
             self.show_battery_notification(&title, &body, NIIF_ERROR);
         } else if live.percent <= thr && !self.profiles.current().warned_low {
             self.profiles.current_mut().warned_low = true;
             let title = format!("Mouse Battery Low ({}%)", live.percent);
             let body = format!(
-                "{} has {}% remaining ({}). Plug in soon.",
-                name, live.percent, est_short
+                "{} has {}% remaining{}. Plug in soon.",
+                name, live.percent, remaining
             );
             self.show_battery_notification(&title, &body, NIIF_WARNING);
         }

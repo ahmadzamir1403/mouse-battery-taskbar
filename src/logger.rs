@@ -27,6 +27,12 @@ struct SYSTEMTIME {
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn SystemTimeToFileTime(utc: *const SYSTEMTIME, file: *mut u64) -> i32;
+    fn TzSpecificLocalTimeToSystemTime(
+        zone: *const std::ffi::c_void,
+        local: *const SYSTEMTIME,
+        utc: *mut SYSTEMTIME,
+    ) -> i32;
     fn FileTimeToSystemTime(file: *const u64, utc: *mut SYSTEMTIME) -> i32;
     fn SystemTimeToTzSpecificLocalTime(
         zone: *const std::ffi::c_void,
@@ -68,6 +74,35 @@ pub fn local_timestamp(epoch: u64) -> Option<String> {
             return None;
         }
         Some(format_stamp(local))
+    }
+}
+
+/// Inverse of the local timestamp in diagnostic logs. Reject invalid dates.
+pub fn log_epoch(stamp: &str) -> Option<u64> {
+    let mut fields = stamp.split(['-', ' ', ':']);
+    let mut number = || fields.next()?.parse::<u16>().ok();
+    let local = SYSTEMTIME {
+        wYear: number()?,
+        wMonth: number()?,
+        wDayOfWeek: 0,
+        wDay: number()?,
+        wHour: number()?,
+        wMinute: number()?,
+        wSecond: number()?,
+        wMilliseconds: 0,
+    };
+    if fields.next().is_some() {
+        return None;
+    }
+    unsafe {
+        let mut utc = std::mem::zeroed();
+        let mut file = 0u64;
+        if TzSpecificLocalTimeToSystemTime(ptr::null(), &local, &mut utc) == 0
+            || SystemTimeToFileTime(&utc, &mut file) == 0
+        {
+            return None;
+        }
+        (file / 10_000_000).checked_sub(11644473600)
     }
 }
 

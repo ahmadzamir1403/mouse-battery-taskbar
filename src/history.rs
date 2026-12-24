@@ -64,3 +64,40 @@ impl BatteryHistory {
             .collect()
     }
 }
+
+/// Require at least three observations and a majority near their median.
+/// A single unusually fast session must not dominate a forecast.
+pub fn consistent_median(samples: impl Iterator<Item = f64>) -> Option<f64> {
+    let mut values: Vec<_> = samples.filter(|v| v.is_finite() && *v > 0.0).collect();
+    if values.len() < 3 {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let n = values.len();
+    let median = (values[(n - 1) / 2] + values[n / 2]) / 2.0;
+    let nearby = values
+        .iter()
+        .filter(|&&v| (v - median).abs() <= median * 0.30)
+        .count();
+    (nearby >= 3 && nearby > n / 2).then_some(median)
+}
+
+#[derive(Debug, Default)]
+pub struct DrainSamples(Vec<f64>);
+
+impl DrainSamples {
+    pub fn add(&mut self, rate: f64) {
+        if (0.1..=30.0).contains(&rate) {
+            if self.0.len() >= 12 {
+                self.0.remove(0);
+            }
+            self.0.push(rate);
+        }
+    }
+    pub fn rate(&self) -> Option<f64> {
+        consistent_median(self.0.iter().copied())
+    }
+    pub fn values(&self) -> &[f64] {
+        &self.0
+    }
+}

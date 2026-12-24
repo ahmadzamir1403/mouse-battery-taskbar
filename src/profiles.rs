@@ -2,7 +2,7 @@
 use crate::{
     charging::Charging,
     hid_mouse::{BatteryReading, DetectedDevice},
-    history::{BatteryHistory, HistoryPoint},
+    history::{BatteryHistory, DrainSamples, HistoryPoint},
     logger::log_line,
     settings::AppSettings,
 };
@@ -24,7 +24,7 @@ pub struct MouseProfile {
     pub hz: u32,
     pub mv: i32,
     pub last: Option<HistoryPoint>,
-    pub rates: BTreeMap<u32, f32>,
+    pub rates: BTreeMap<u32, DrainSamples>,
     pending: Option<i32>,
     baseline: Option<(u64, i32, u32)>,
 }
@@ -111,22 +111,30 @@ impl MouseProfile {
             self.dpi = r.dpi;
         }
         self.mv = r.voltage_mv;
-        if r.charging || self.charge.settling() || r.polling_hz == 0 {
+        // Measure from one firmware step to another. The first partial
+        // interval after waking, unplugging or changing polling rate is biased.
+        if tracking || self.charge.settling() || r.charging || r.polling_hz == 0 {
             self.baseline = None;
-        } else if self.pending.is_none() {
-            let (start, base, hz) = *self.baseline.get_or_insert((now, pct, self.hz));
-            let elapsed = now.saturating_sub(start);
-            if hz != self.hz || pct > base {
-                self.baseline = Some((now, pct, self.hz));
-            } else if base - pct >= 5 && elapsed >= 900 {
-                let rate = (base - pct) as f32 * 3600.0 / elapsed as f32;
-                if (0.1..=25.0).contains(&rate) {
-                    self.rates
-                        .entry(hz)
-                        .and_modify(|v| *v = *v * 0.7 + rate * 0.3)
-                        .or_insert(rate);
+        } else if let Some(p) = prior.filter(|_| self.pending.is_none()) {
+            if pct > p.pct
+                || p.pct - pct > 10
+                || self.baseline.is_some_and(|(_, _, hz)| hz != self.hz)
+            {
+                self.baseline = None;
+            } else if pct < p.pct {
+                if let Some((start, base, hz)) = self.baseline {
+                    let dt = now.saturating_sub(start);
+                    if base - pct >= 5 {
+                        if dt >= 600 {
+                            self.rates
+                                .entry(hz)
+                                .or_default()
+                                .add((base - pct) as f64 * 3600.0 / dt as f64);
+                        }
+                        self.baseline = None;
+                    }
                 }
-                self.baseline = Some((now, pct, self.hz));
+                self.baseline.get_or_insert((now, pct, self.hz));
             }
         }
         r.percent = pct;
@@ -162,6 +170,7 @@ impl MouseProfile {
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Routes {
     pub preferred: Option<usize>,
+    pub settling: bool,
     pub connections: Vec<Vec<String>>,
 }
 
@@ -244,6 +253,10 @@ impl ProfileStore {
     pub fn routes(&self) -> Routes {
         Routes {
             preferred: self.preferred,
+            settling: self
+                .mice
+                .get(self.active)
+                .is_some_and(|p| p.charge.settling()),
             connections: self.mice.iter().map(|p| p.connections.clone()).collect(),
         }
     }
@@ -332,7 +345,7 @@ impl ProfileStore {
                     && after.epoch > before.epoch
                 {
                     let mut prev = before;
-                    old.charge.merge_rate(p.charge);
+                    old.charge.merge_rate(&p.charge);
                     for point in old
                         .history
                         .points
@@ -357,7 +370,7 @@ impl ProfileStore {
             p.last_full = p.last_full.max(old.last_full);
             if old.last.map(|x| x.epoch) > p.last.map(|x| x.epoch) {
                 p.last = old.last;
-                old.charge.merge_rate(p.charge);
+                old.charge.merge_rate(&p.charge);
                 p.charge = old.charge;
                 p.mv = old.mv;
                 p.hz = old.hz;
@@ -375,7 +388,9 @@ impl ProfileStore {
 
     pub fn load(dir: &Path, defaults: &AppSettings, now: u64) -> Self {
         let mut store = Self::default();
+        let mut seed = true;
         if let Ok(data) = fs::read_to_string(dir.join("profiles.cfg")) {
+            seed = !data.lines().any(|line| line == "Forecast=2");
             store.decode(&data, defaults, now);
             if !data.lines().any(|line| line.starts_with("Charge=")) {
                 for p in &mut store.mice {
@@ -392,6 +407,9 @@ impl ProfileStore {
                 p.upgrade_charge_history();
             }
         }
+        if seed && !store.mice.is_empty() {
+            store.seed_forecasts(dir, now);
+        }
         if store.mice.is_empty() {
             store
                 .mice
@@ -402,6 +420,65 @@ impl ProfileStore {
             .preferred
             .unwrap_or(store.active.min(store.mice.len() - 1));
         store
+    }
+
+    // Reconstruct independent observations from the local poll logs once.
+    // Only import the learned samples, never change graph points or live state.
+    fn seed_forecasts(&mut self, dir: &Path, now: u64) {
+        let mut training: Vec<_> = self.mice.iter().map(|_| MouseProfile::default()).collect();
+        for file in ["app.prev.log", "app.log"] {
+            let Ok(log) = fs::read_to_string(dir.join(file)) else {
+                continue;
+            };
+            for line in log.lines() {
+                let Some(((time, _, charging), poll)) = parse_poll(line) else {
+                    continue;
+                };
+                let Some(epoch) = crate::logger::log_epoch(&time) else {
+                    continue;
+                };
+                if epoch > now || now - epoch > 30 * 86400 {
+                    continue;
+                }
+                let mut matches = self.mice.iter().enumerate().filter(|(_, p)| {
+                    p.connections.iter().any(|key| {
+                        if poll.id.contains('#') {
+                            key.split('@').next() == Some(poll.id.as_str())
+                        } else {
+                            model(key) == poll.id
+                        }
+                    })
+                });
+                let Some((i, _)) = matches.next() else {
+                    continue;
+                };
+                if matches.next().is_some() {
+                    continue;
+                }
+                let p = &mut training[i];
+                if p.last.is_some_and(|last| last.epoch >= epoch) {
+                    continue;
+                }
+                p.observe(&mut BatteryReading {
+                    device_key: poll.id,
+                    product_name: poll.name,
+                    percent: poll.raw,
+                    raw_percent: poll.raw,
+                    charging,
+                    voltage_mv: poll.mv,
+                    polling_hz: poll.hz,
+                    dpi: poll.dpi,
+                    dpi_stages: vec![],
+                    dpi_stage_idx: 0,
+                    awake: true,
+                    updated_epoch: epoch,
+                });
+            }
+        }
+        for (p, trained) in self.mice.iter_mut().zip(training) {
+            p.charge.merge_rate(&trained.charge);
+            p.rates = trained.rates;
+        }
     }
 
     fn decode(&mut self, data: &str, defaults: &AppSettings, now: u64) {
@@ -435,11 +512,11 @@ impl ProfileStore {
                         "Notified" => p.notified_full_100 = value == "true",
                         "Low" => p.warned_low = value == "true",
                         "Critical" => p.warned_crit_10 = value == "true",
-                        "Rate" => {
-                            if let Some((hz, rate)) = value.split_once(',') {
-                                if let (Ok(hz), Ok(rate)) = (hz.parse(), rate.parse::<f32>()) {
-                                    if (0.1..=25.0).contains(&rate) {
-                                        p.rates.insert(hz, rate);
+                        "Drain" => {
+                            if let Some((hz, values)) = value.split_once(',') {
+                                if let Ok(hz) = hz.parse::<u32>() {
+                                    for rate in values.split(',').filter_map(|v| v.parse().ok()) {
+                                        p.rates.entry(hz).or_default().add(rate);
                                     }
                                 }
                             }
@@ -461,7 +538,7 @@ impl ProfileStore {
     }
 
     fn encode(&self) -> String {
-        let mut data = format!("Active={}\n", self.active);
+        let mut data = format!("Forecast=2\nActive={}\n", self.active);
         if let Some(i) = self.preferred {
             let _ = writeln!(data, "Preferred={i}");
         }
@@ -476,8 +553,12 @@ impl ProfileStore {
             let _=writeln!(data,"Alerts={}\nThreshold={}\nDpi={}\nHz={}\nMv={}\nFull={}\nNotified={}\nLow={}\nCritical={}",
                 p.alerts,p.threshold,p.dpi,p.hz,p.mv,p.last_full,p.notified_full_100,p.warned_low,p.warned_crit_10);
             let _ = writeln!(data, "Charge={}", p.charge.encode());
-            for (hz, rate) in &p.rates {
-                let _ = writeln!(data, "Rate={hz},{rate}");
+            for (hz, samples) in &p.rates {
+                let _ = write!(data, "Drain={hz}");
+                for rate in samples.values() {
+                    let _ = write!(data, ",{rate}");
+                }
+                data.push('\n');
             }
             if let Some(v) = p.last {
                 let _ = writeln!(data, "Last={},{},{}", v.epoch, v.pct, v.charging as u8);
@@ -604,7 +685,7 @@ fn parse_poll(line: &str) -> Option<((String, i32, bool), Poll)> {
     let (id, entry) = entry.split_once(") raw=")?;
     let mut cols = entry.split_whitespace();
     let raw = cols.next()?.strip_suffix('%')?.parse().ok()?;
-    if !(0..=100).contains(&raw) || id.len() != 9 {
+    if !(0..=100).contains(&raw) || model(id).len() != 9 {
         return None;
     }
     let disp = cols
@@ -769,23 +850,27 @@ mod tests {
             (310, 95, true, 56),
             (609, 95, true, 62),
             (610, 90, false, 62),
-            (730, 70, false, 70),
-            (740, 95, true, 70),
-            (800, 95, true, 72),
+            (730, 75, false, 62),
+            (767, 70, false, 62),
+            (797, 70, false, 62),
+            (827, 70, false, 64),
+            (857, 70, false, 66),
+            (887, 70, false, 68),
+            (917, 70, false, 70),
+            (920, 95, true, 70),
+            (980, 95, true, 71),
         ] {
             let mut r = sample(time, raw, charging);
             r.voltage_mv = 0;
             p.observe(&mut r);
             assert_eq!(r.percent, expected, "time {time}");
         }
-        assert_eq!(p.charge.seconds_per_point(), 30);
+        assert!(p.charge.encode().contains(";50,70,600,0"));
+        assert_eq!(p.charge.seconds_left(980), None);
+        assert_eq!(MouseProfile::new("Other", &cfg).charge.encode(), "0");
         assert_eq!(
-            MouseProfile::new("Other", &cfg).charge.seconds_per_point(),
-            47
-        );
-        assert_eq!(
-            Charging::decode(&p.charge.encode(), 801).seconds_per_point(),
-            30
+            Charging::decode(&p.charge.encode(), 981).encode(),
+            p.charge.encode()
         );
     }
 
@@ -825,8 +910,8 @@ mod tests {
             (1, 80, 80),
             (5, 100, 80),
             (35, 95, 80),
-            (335, 95, 87),
-            (635, 100, 93),
+            (335, 95, 84),
+            (635, 100, 88),
             (666, 100, 100),
             (697, 100, 100),
         ] {
@@ -835,7 +920,7 @@ mod tests {
             assert_eq!(r.percent, expected);
         }
         assert_eq!(p.last_full, 666);
-        assert_eq!(p.charge.seconds_per_point(), 31);
+        assert_eq!(p.charge.encode(), "0;80,100,630,1");
     }
 
     #[test]
@@ -847,25 +932,28 @@ mod tests {
         let p = db.current_mut();
         p.threshold = 30;
         p.alerts = false;
-        for t in (0..=1800).step_by(180) {
-            p.observe(&mut sample(t, if t < 1800 { 75 } else { 70 }, false));
+        for t in (0..=7200).step_by(180) {
+            p.observe(&mut sample(t, 95 - 5 * (t / 1800) as i32, false));
+            if t == 5400 {
+                assert_eq!(p.rates[&2000].rate(), None);
+            }
         }
-        assert_eq!(p.rates[&2000], 10.0);
-        let mut fast = sample(1980, 65, false);
+        assert_eq!(p.rates[&2000].rate(), Some(10.0));
+        let mut fast = sample(7380, 70, false);
         fast.polling_hz = 8000;
         p.observe(&mut fast);
         assert!(!p.rates.contains_key(&8000));
         db.select(1);
         db.preferred = Some(1);
         let mut other = ProfileStore::default();
-        other.decode(&db.encode(), &cfg, 2000);
+        other.decode(&db.encode(), &cfg, 7500);
         assert_eq!(db.routes(), other.routes());
         assert_eq!(other.current().threshold, 20);
         assert!(other.current().alerts);
         assert!(other.current().rates.is_empty());
         assert!(!other.mice[0].alerts);
         assert_eq!(other.mice[0].threshold, 30);
-        assert_eq!(other.mice[0].rates[&2000], 10.0);
+        assert_eq!(other.mice[0].rates[&2000].rate(), Some(10.0));
         assert_eq!(db.mice[0].history.points, other.mice[0].history.points);
         assert!(other.mice[0].history.last_24h(100000).is_empty());
     }
@@ -904,6 +992,41 @@ mod tests {
         db.move_connection(&a, None, &cfg);
         assert_eq!(db.routes().owner(&a, &both), Some(1));
         assert_eq!(db.routes().owner(&b, &both), Some(0));
+    }
+
+    #[test]
+    fn upgrade_seeds_only_matching_runs_and_never_duplicates_them() {
+        let dir = std::env::temp_dir().join(format!("mbt-forecast-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let config="Mouse=One\nConnection=0001:0001#abc\nCharge=22\nMouse=Two\nConnection=0001:0002#def\nCharge=30\n";
+        fs::write(dir.join("profiles.cfg"), config).unwrap();
+        let mut log = String::new();
+        for t in [1700000000, 1700002000, 1700004000] {
+            for (dt, raw, charging) in [
+                (0, 70, false),
+                (30, 75, true),
+                (330, 90, true),
+                (630, 95, true),
+                (930, 100, true),
+                (961, 100, true),
+            ] {
+                let stamp = crate::logger::local_timestamp(t + dt).unwrap();
+                let _=writeln!(log,"[{stamp}] [POLL] Test (0001:0001#abc) raw={raw}% disp={raw}% 4000mV chg={charging} 2000Hz 1600DPI");
+            }
+        }
+        fs::write(dir.join("app.log"), log).unwrap();
+        let defaults = AppSettings::default();
+        let db = ProfileStore::load(&dir, &defaults, 1700005000);
+        let trained = db.mice[0].charge.encode();
+        assert_eq!(trained.matches(";70,100,900,1").count(), 3);
+        assert_eq!(db.mice[1].charge.encode(), "0");
+        assert!(db.mice[0].history.points.is_empty());
+        fs::write(dir.join("profiles.cfg"), db.encode()).unwrap();
+        let restored = ProfileStore::load(&dir, &defaults, 1700005000);
+        assert_eq!(restored.mice[0].charge.encode(), trained);
+        fs::remove_file(dir.join("app.log")).unwrap();
+        fs::remove_file(dir.join("profiles.cfg")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

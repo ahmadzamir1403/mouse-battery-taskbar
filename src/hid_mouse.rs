@@ -10,6 +10,82 @@ use crate::win32::*;
 
 const SUPPORTED_VIDS: [u16; 2] = [0x373B, 0x3554];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DpiFormat {
+    Standard,
+    Paw3950Ultra,
+    Unknown,
+}
+
+impl DpiFormat {
+    // Each axis has a low byte and a nibble containing the two upper
+    // bits, a range flag, and a doubling flag. The UI displays X DPI.
+    fn decode(self, bytes: [u8; 4]) -> Option<u32> {
+        if bytes.into_iter().fold(0u8, u8::wrapping_add) != 0x55 {
+            return None;
+        }
+        let mode = bytes[2];
+        let raw = u32::from(bytes[0]) | (u32::from(mode & 0x0c) << 6);
+        let base = match self {
+            Self::Paw3950Ultra if mode & 2 != 0 => 10_050 + raw * 50,
+            Self::Paw3950Ultra => (raw + 1) * 10,
+            Self::Standard => (raw + 1) * 50,
+            Self::Unknown => return None,
+        };
+        let dpi = base << (mode & 1);
+        (dpi <= 42_000).then_some(dpi)
+    }
+
+    // Write equal X and Y values, preserving the existing single-DPI control.
+    fn encode(self, dpi: u32) -> Option<[u8; 4]> {
+        if dpi == 0 || dpi > 42_000 {
+            return None;
+        }
+        let double = dpi > 30_000;
+        let base = if double { dpi / 2 } else { dpi };
+        let (raw, range) = match self {
+            Self::Paw3950Ultra if base > 10_000 => (base.checked_sub(10_050)? / 50, 2),
+            Self::Paw3950Ultra => ((base / 10).checked_sub(1)?, 0),
+            Self::Standard => ((base / 50).checked_sub(1)?, 0),
+            Self::Unknown => return None,
+        };
+        let lo = raw as u8;
+        let axis = ((raw >> 8) as u8) << 2 | range | u8::from(double);
+        let mode = axis | (axis << 4);
+        let check = 0x55u8.wrapping_sub(lo.wrapping_add(lo).wrapping_add(mode));
+        let bytes = [lo, lo, mode, check];
+        // Never silently truncate a requested setting to a different value.
+        (self.decode(bytes) == Some(dpi)).then_some(bytes)
+    }
+
+    pub fn adjusted(self, current: u32, delta: i32) -> Option<u32> {
+        let min = if self == Self::Paw3950Ultra { 10 } else { 50 };
+        let limit = if self == Self::Paw3950Ultra {
+            42_000
+        } else {
+            26_000
+        };
+        // Allow stepping down from an existing high preset without jumping to the limit.
+        let target = current
+            .saturating_add_signed(delta)
+            .clamp(min, limit.max(current));
+        if target == current {
+            return None;
+        }
+        let step = match target {
+            30_001.. => 100,
+            ..=10_000 if self == Self::Paw3950Ultra => 10,
+            _ => 50,
+        };
+        let next = if delta > 0 {
+            target.div_ceil(step) * step
+        } else {
+            target / step * step
+        };
+        (next != current && self.encode(next).is_some()).then_some(next)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct DetectedDevice {
     pub key: String,
@@ -29,6 +105,7 @@ pub struct BatteryReading {
     pub voltage_mv: i32,
     pub polling_hz: u32, // Live polling rate in Hz (e.g. 1000, 2000, 4000, 8000), 0 if unknown
     pub dpi: u32,        // Live active DPI (e.g. 800, 1600), 0 if unknown
+    pub dpi_format: DpiFormat,
     pub dpi_stages: Vec<u32>, // Onboard DPI stages read from mouse (e.g. [400, 800, 1600, 3200])
     pub dpi_stage_idx: usize, // Active 0-based DPI stage index
     pub awake: bool,
@@ -282,19 +359,24 @@ pub fn check_dongle_online(dev: &DetectedDevice) -> Option<bool> {
     }
 }
 
-pub fn query_device(dev: &DetectedDevice, timeout_ms: u32) -> Option<BatteryReading> {
-    read_device(dev, timeout_ms, false)
+pub fn query_device(
+    dev: &DetectedDevice,
+    timeout_ms: u32,
+    format: DpiFormat,
+) -> Option<BatteryReading> {
+    read_device(dev, timeout_ms, false, format)
 }
 
 /// Background checks may only contact an already-online receiver.
-pub fn query_online(dev: &DetectedDevice) -> Option<BatteryReading> {
-    read_device(dev, 700, true)
+pub fn query_online(dev: &DetectedDevice, format: DpiFormat) -> Option<BatteryReading> {
+    read_device(dev, 700, true, format)
 }
 
 fn read_device(
     dev: &DetectedDevice,
     timeout_ms: u32,
     require_online: bool,
+    format: DpiFormat,
 ) -> Option<BatteryReading> {
     unsafe {
         let handle = CreateFileW(
@@ -364,7 +446,7 @@ fn read_device(
         }
 
         // Read-only flash telemetry: polling rate (0x0000) & onboard DPI stages (0x0002/0x0004/0x000C)
-        let (polling_hz, dpi, dpi_stages, dpi_stage_idx) = read_polling_and_dpi(handle);
+        let (polling_hz, dpi, dpi_stages, dpi_stage_idx) = read_polling_and_dpi(handle, format);
         CloseHandle(handle);
 
         Some(BatteryReading {
@@ -377,6 +459,7 @@ fn read_device(
             voltage_mv: mv,
             polling_hz,
             dpi,
+            dpi_format: format,
             dpi_stages,
             dpi_stage_idx,
             awake: true,
@@ -419,15 +502,16 @@ pub fn set_dpi_stage(dev: &DetectedDevice, stage_idx: u8) -> bool {
     }
 }
 
-/// Writes a custom DPI value (50..=26000 in 50 DPI steps) to the specified onboard DPI stage
-/// (register 0x000C + stage_idx * 4) using vendor OP_WRITE (0x07) in 50-DPI-step format `[lo, lo, mode, chk]`.
-pub fn set_stage_dpi_value(dev: &DetectedDevice, stage_idx: u8, dpi: u32) -> bool {
-    let clamped = ((dpi.clamp(50, 26000) + 25) / 50) * 50;
-    let raw = (clamped / 50).saturating_sub(1);
-    let lo = (raw & 0xFF) as u8;
-    let hi2 = ((raw >> 8) & 0x03) as u8;
-    let mode = (hi2 << 6) | (hi2 << 2);
-    let word_chk = 0x55u8.wrapping_sub(lo.wrapping_add(lo).wrapping_add(mode));
+/// Write a single preset using the format that decoded the current live reading.
+pub fn set_stage_dpi_value(
+    dev: &DetectedDevice,
+    stage_idx: u8,
+    dpi: u32,
+    format: DpiFormat,
+) -> bool {
+    let Some(bytes) = format.encode(dpi).filter(|_| stage_idx < 6) else {
+        return false;
+    };
     let addr = 0x000Cu16 + (stage_idx as u16) * 4;
 
     unsafe {
@@ -450,10 +534,7 @@ pub fn set_stage_dpi_value(dev: &DetectedDevice, stage_idx: u8, dpi: u32) -> boo
         req[3] = (addr >> 8) as u8;
         req[4] = (addr & 0xFF) as u8;
         req[5] = 0x04; // LEN = 4 bytes
-        req[6] = lo;
-        req[7] = lo;
-        req[8] = mode;
-        req[9] = word_chk;
+        req[6..10].copy_from_slice(&bytes);
         let sum: u8 = req[..16].iter().fold(0u8, |a, &b| a.wrapping_add(b));
         req[16] = 0x55u8.wrapping_sub(sum);
 
@@ -508,72 +589,52 @@ pub fn set_polling_hz(dev: &DetectedDevice, hz: u32) -> bool {
 }
 
 /// Strictly read-only vendor flash query (opcode 0x08) for active polling rate & all DPI stages.
-unsafe fn read_polling_and_dpi(handle: HANDLE) -> (u32, u32, Vec<u32>, usize) {
-    let mut polling_hz = 0u32;
-    let mut dpi = 0u32;
-    let mut stages = Vec::new();
-    let mut active_idx = 0usize;
-
-    if let Some(r0) = send_read_flash(handle, 0x0000, 6, 300) {
-        if r0[1] == 0x08 && r0[2] == 0x00 {
-            let rate_code = r0[6];
-            let rate_chk = r0[7];
-            if rate_code.wrapping_add(rate_chk) == 0x55 {
-                polling_hz = match rate_code {
-                    0x08 => 125,
-                    0x04 => 250,
-                    0x02 => 500,
-                    0x01 => 1000,
-                    0x10 => 2000,
-                    0x20 => 4000,
-                    0x40 => 8000,
-                    _ => 0,
-                };
-            }
-
-            let count_raw = r0[8];
-            let count_chk = r0[9];
-            let stage_count = if count_raw.wrapping_add(count_chk) == 0x55 {
-                (count_raw as usize).clamp(1, 6)
-            } else {
-                4
-            };
-
-            let stage_idx = r0[10];
-            let stage_chk = r0[11];
-            if stage_idx.wrapping_add(stage_chk) == 0x55 && (stage_idx as usize) < stage_count {
-                active_idx = stage_idx as usize;
-            }
-
-            // Read all onboard DPI stages (4 bytes each starting at 0x000C)
-            for s in 0..stage_count {
-                let dpi_addr = 0x000Cu16 + (s as u16) * 4;
-                if let Some(rd) = send_read_flash(handle, dpi_addr, 4, 250) {
-                    if rd[1] == 0x08 && rd[2] == 0x00 {
-                        let x_lo = rd[6];
-                        let y_lo = rd[7];
-                        let hi = rd[8];
-                        let chk = rd[9];
-                        let sum = x_lo.wrapping_add(y_lo).wrapping_add(hi).wrapping_add(chk);
-                        if sum == 0x55 {
-                            let x_hi = ((hi >> 2) & 0x03) as u32;
-                            let raw_x = (x_hi << 8) | (x_lo as u32);
-                            let val = (raw_x + 1) * 50;
-                            if (50..=42000).contains(&val) {
-                                stages.push(val);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(&v) = stages.get(active_idx) {
-                dpi = v;
-            }
+unsafe fn read_polling_and_dpi(handle: HANDLE, format: DpiFormat) -> (u32, u32, Vec<u32>, usize) {
+    let Some(r0) = send_read_flash(handle, 0, 6, 300).filter(|r| r[1] == 8 && r[2] == 0) else {
+        return (0, 0, Vec::new(), 0);
+    };
+    let hz = if r0[6].wrapping_add(r0[7]) == 0x55 {
+        match r0[6] {
+            0x08 => 125,
+            0x04 => 250,
+            0x02 => 500,
+            0x01 => 1000,
+            0x10 => 2000,
+            0x20 => 4000,
+            0x40 => 8000,
+            _ => 0,
         }
+    } else {
+        0
+    };
+
+    let count = r0[8];
+    let active = r0[10] as usize;
+    if format == DpiFormat::Unknown
+        || count.wrapping_add(r0[9]) != 0x55
+        || !(1..=6).contains(&count)
+        || r0[10].wrapping_add(r0[11]) != 0x55
+        || active >= count as usize
+    {
+        return (hz, 0, Vec::new(), 0);
     }
 
-    (polling_hz, dpi, stages, active_idx)
+    // Never collapse the list around an unreadable preset. A shifted index
+    // would select or overwrite the wrong onboard stage.
+    let mut stages = Vec::with_capacity(count as usize);
+    for index in 0..count {
+        let addr = 0x000c + u16::from(index) * 4;
+        let value = send_read_flash(handle, addr, 4, 250)
+            .filter(|r| {
+                r[1] == 8 && r[2] == 0 && u16::from_be_bytes([r[3], r[4]]) == addr && r[5] == 4
+            })
+            .and_then(|r| format.decode([r[6], r[7], r[8], r[9]]));
+        let Some(dpi) = value else {
+            return (hz, 0, Vec::new(), 0);
+        };
+        stages.push(dpi);
+    }
+    (hz, stages[active], stages, active)
 }
 
 unsafe fn send_read_flash(handle: HANDLE, addr: u16, len: u8, timeout_ms: u32) -> Option<[u8; 17]> {
@@ -718,4 +779,62 @@ unsafe fn write_overlapped(handle: HANDLE, req: &[u8; 17], timeout_ms: u32) -> b
     }
     CloseHandle(w_ev);
     ok && written == 17
+}
+
+#[cfg(test)]
+mod dpi_tests {
+    use super::DpiFormat::*;
+
+    #[test]
+    fn a9_air_onboard_presets_round_trip_exactly() {
+        for (bytes, dpi) in [
+            ([39, 39, 0, 7], 400),
+            ([79, 79, 0, 183], 800),
+            ([159, 159, 0, 23], 1600),
+            ([63, 63, 68, 147], 3200),
+        ] {
+            assert_eq!(Paw3950Ultra.decode(bytes), Some(dpi));
+            assert_eq!(Paw3950Ultra.encode(dpi), Some(bytes));
+        }
+    }
+
+    #[test]
+    fn ultra_switches_ranges_without_losing_high_bits() {
+        assert_eq!(Paw3950Ultra.encode(10_050), Some([0, 0, 0x22, 0x33]));
+        assert_eq!(Paw3950Ultra.encode(16_000), Some([119, 119, 0x22, 0x45]));
+        assert_eq!(Paw3950Ultra.encode(42_000), Some([219, 219, 0x33, 0x6c]));
+        for dpi in (10..=10_000)
+            .step_by(10)
+            .chain((10_050..=30_000).step_by(50))
+            .chain((30_100..=42_000).step_by(100))
+        {
+            let bytes = Paw3950Ultra.encode(dpi).unwrap();
+            assert_eq!(Paw3950Ultra.decode(bytes), Some(dpi));
+        }
+    }
+
+    #[test]
+    fn x1_pro_preserves_standard_units() {
+        assert_eq!(Standard.decode([31, 31, 0, 23]), Some(1600));
+        assert_eq!(Standard.encode(1600), Some([31, 31, 0, 23]));
+        assert_eq!(Standard.decode([63, 63, 68, 147]), Some(16_000));
+        assert_eq!(Standard.encode(16_000), Some([63, 63, 68, 147]));
+        assert_eq!(Standard.adjusted(1600, 50), Some(1650));
+    }
+
+    #[test]
+    fn adjustments_use_displayed_dpi_and_reject_invalid_presets() {
+        assert_eq!(Paw3950Ultra.adjusted(1600, -50), Some(1550));
+        assert_eq!(Paw3950Ultra.adjusted(1610, 100), Some(1710));
+        assert_eq!(Paw3950Ultra.adjusted(10_000, 50), Some(10_050));
+        assert_eq!(Paw3950Ultra.adjusted(10_050, -50), Some(10_000));
+        assert_eq!(Paw3950Ultra.adjusted(30_000, 50), Some(30_100));
+        assert_eq!(Paw3950Ultra.adjusted(42_000, 50), None);
+        assert_eq!(Paw3950Ultra.decode([159, 159, 0, 24]), None);
+        for value in [0, 9, 10_010, 30_050, 42_100] {
+            assert_eq!(Paw3950Ultra.encode(value), None);
+        }
+        assert_eq!(Unknown.encode(800), None);
+        assert_eq!(Unknown.decode([79, 79, 0, 183]), None);
+    }
 }

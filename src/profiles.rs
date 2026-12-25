@@ -1,7 +1,7 @@
 //! Physical mouse profiles. Each connection represents one HID endpoint.
 use crate::{
     charging::Charging,
-    hid_mouse::{BatteryReading, DetectedDevice},
+    hid_mouse::{BatteryReading, DetectedDevice, DpiFormat},
     history::{push_recent, BatteryHistory, DrainSamples, DrainTracker, HistoryPoint},
     logger::log_line,
     settings::AppSettings,
@@ -52,6 +52,7 @@ impl MouseProfile {
             charging: false,
             polling_hz: self.hz,
             dpi: self.dpi,
+            dpi_format: DpiFormat::Unknown,
             dpi_stages: vec![],
             dpi_stage_idx: 0,
             awake: false,
@@ -224,6 +225,29 @@ impl Routes {
     pub fn owner(&self, d: &DetectedDevice, devices: &[DetectedDevice]) -> Option<usize> {
         self.find(d, devices).map(|(i, _)| i)
     }
+
+    pub fn dpi_format(&self, d: &DetectedDevice, devices: &[DetectedDevice]) -> DpiFormat {
+        // The 8K dongle identifies the receiver, not its paired sensor.
+        // Only use the wired model of the profile that owns this endpoint.
+        match model(&d.key) {
+            "373B:120A" => DpiFormat::Paw3950Ultra,
+            "373B:1016" => DpiFormat::Standard,
+            id => {
+                let connections = self
+                    .owner(d, devices)
+                    .and_then(|idx| self.connections.get(idx))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let paired = |pid| connections.iter().any(|key| model(key) == pid);
+                match (paired("373B:120A"), paired("373B:1016")) {
+                    (true, false) => DpiFormat::Paw3950Ultra,
+                    (true, true) => DpiFormat::Unknown,
+                    (false, false) if id == "373B:11D9" => DpiFormat::Unknown,
+                    _ => DpiFormat::Standard,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -383,8 +407,10 @@ impl ProfileStore {
     pub fn load(dir: &Path, defaults: &AppSettings, now: u64) -> Self {
         let mut store = Self::default();
         let mut seed = true;
+        let mut legacy_dpi = true;
         if let Ok(data) = fs::read_to_string(dir.join("profiles.cfg")) {
             seed = !data.lines().any(|line| line == "Forecast=3");
+            legacy_dpi = !data.lines().any(|line| line == "DpiEncoding=2");
             store.decode(&data, defaults, now);
             if !data.lines().any(|line| line.starts_with("Charge=")) {
                 for p in &mut store.mice {
@@ -403,6 +429,18 @@ impl ProfileStore {
         }
         if seed && !store.mice.is_empty() {
             store.seed_forecasts(dir, now);
+        }
+        if legacy_dpi {
+            // The old cache lost the range bits. Wait for a fresh read instead
+            // of dividing all values by five (wrong for high-DPI presets).
+            for p in &mut store.mice {
+                if p.connections
+                    .iter()
+                    .any(|c| matches!(model(c), "373B:120A" | "373B:11D9"))
+                {
+                    p.dpi = 0;
+                }
+            }
         }
         if store.mice.is_empty() {
             store
@@ -463,6 +501,7 @@ impl ProfileStore {
                     voltage_mv: poll.mv,
                     polling_hz: poll.hz,
                     dpi: poll.dpi,
+                    dpi_format: DpiFormat::Unknown,
                     dpi_stages: vec![],
                     dpi_stage_idx: 0,
                     awake: true,
@@ -582,7 +621,7 @@ impl ProfileStore {
     }
 
     fn encode(&self) -> String {
-        let mut data = format!("Forecast=3\nActive={}\n", self.active);
+        let mut data = format!("Forecast=3\nDpiEncoding=2\nActive={}\n", self.active);
         if let Some(i) = self.preferred {
             let _ = writeln!(data, "Preferred={i}");
         }
@@ -813,6 +852,7 @@ mod tests {
             device_key: "test".into(),
             product_name: "Mouse".into(),
             dpi: 1600,
+            dpi_format: DpiFormat::Standard,
             polling_hz: 2000,
             voltage_mv: 4140,
             awake: true,
@@ -1057,6 +1097,54 @@ mod tests {
         assert!(db.current().charge.anchored());
         assert_eq!(db.current().cached().unwrap().percent, 75);
         assert_eq!(db.current().history.points.last().unwrap().pct, 75);
+    }
+
+    #[test]
+    fn dpi_format_follows_the_linked_mouse_even_when_inactive() {
+        let cfg = AppSettings::default();
+        let mut db = ProfileStore::default();
+        db.decode(
+            "Mouse=X1\nConnection=373B:1016\nConnection=373B:101B\nMouse=Air\nConnection=373B:120A\nConnection=373B:11D9#paired\n",
+            &cfg, 1000,
+        );
+        let devices = [
+            device("373B:101B#x1"),
+            device("373B:120A#usb"),
+            device("373B:11D9#paired"),
+            device("373B:11D9#other"),
+        ];
+        let routes = db.routes();
+        assert_eq!(
+            routes.dpi_format(&devices[0], &devices),
+            DpiFormat::Standard
+        );
+        assert_eq!(
+            routes.dpi_format(&devices[1], &devices),
+            DpiFormat::Paw3950Ultra
+        );
+        assert_eq!(
+            routes.dpi_format(&devices[2], &devices),
+            DpiFormat::Paw3950Ultra
+        );
+        assert_eq!(routes.dpi_format(&devices[3], &devices), DpiFormat::Unknown);
+    }
+
+    #[test]
+    fn stale_air_dpi_is_invalidated_once_without_changing_x1() {
+        let dir = std::env::temp_dir().join(format!("mbt-dpi-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("profiles.cfg");
+        fs::write(&file, "Forecast=3\nMouse=X1\nConnection=373B:1016\nDpi=1600\nMouse=Air\nConnection=373B:120A\nDpi=16000\n").unwrap();
+        let cfg = AppSettings::default();
+        let mut db = ProfileStore::load(&dir, &cfg, 1000);
+        assert_eq!(db.mice[0].dpi, 1600);
+        assert_eq!(db.mice[1].dpi, 0);
+        db.mice[1].dpi = 3200;
+        fs::write(&file, db.encode()).unwrap();
+        let restored = ProfileStore::load(&dir, &cfg, 1001);
+        assert_eq!(restored.mice[1].dpi, 3200);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

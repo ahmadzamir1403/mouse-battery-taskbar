@@ -340,7 +340,11 @@ fn main() {
                             {
                                 continue;
                             }
-                            if let Some(r) = query_device(d, if forced { 1000 } else { 700 }) {
+                            if let Some(r) = query_device(
+                                d,
+                                if forced { 1000 } else { 700 },
+                                routing.dpi_format(d, &devices),
+                            ) {
                                 if live.is_none() {
                                     live = Some(r);
                                 } else {
@@ -368,7 +372,9 @@ fn main() {
                                 .iter()
                                 .filter(|d| routing.owner(d, &devices) == Some(idx))
                             {
-                                if let Some(sample) = hid_mouse::query_online(dev) {
+                                if let Some(sample) =
+                                    hid_mouse::query_online(dev, routing.dpi_format(dev, &devices))
+                                {
                                     background.push(sample);
                                     break;
                                 }
@@ -1257,51 +1263,35 @@ fn handle_flyout_action(act: FlyoutAction) {
                 }
             }
             FlyoutAction::AdjustDpi(delta) => {
-                let target_dev = app.live_device();
-                if target_dev.is_none()
-                    || !app
-                        .reading
-                        .as_ref()
-                        .is_some_and(|r| !r.dpi_stages.is_empty())
-                {
+                let Some(dev) = app.live_device() else { return };
+                let Some(r) = app.reading.as_mut() else {
                     return;
-                }
+                };
+                let Some(slot) = r.dpi_stages.get_mut(r.dpi_stage_idx) else {
+                    return;
+                };
+                let format = r.dpi_format;
+                let Some(next_dpi) = format.adjusted(*slot, delta) else {
+                    return;
+                };
+                let stage_idx = r.dpi_stage_idx as u8;
+                *slot = next_dpi;
+                r.dpi = next_dpi;
+                app.profiles.current_mut().dpi = next_dpi;
 
-                let mut stage_idx: u8 = 0;
-                let mut next_dpi: u32 = 0;
-                if let Some(ref mut r) = app.reading {
-                    if r.dpi_stage_idx >= r.dpi_stages.len() {
-                        return;
+                let force_flag = Arc::clone(&app.force_poll_flag);
+                thread::spawn(move || {
+                    let ok = set_stage_dpi_value(&dev, stage_idx, next_dpi, format);
+                    log_line(
+                        "HID",
+                        &format!(
+                            "set_stage_dpi_value(stage={stage_idx}, {next_dpi} DPI) -> ok={ok}"
+                        ),
+                    );
+                    if let Ok(mut f) = force_flag.lock() {
+                        *f = true;
                     }
-                    stage_idx = r.dpi_stage_idx as u8;
-                    let cur = r.dpi_stages[r.dpi_stage_idx];
-                    let raw_next = (cur as i32 + delta).clamp(50, 26000) as u32;
-                    next_dpi = ((raw_next + 25) / 50) * 50;
-                    r.dpi = next_dpi;
-                    if let Some(slot) = r.dpi_stages.get_mut(stage_idx as usize) {
-                        *slot = next_dpi;
-                    }
-                    app.profiles.current_mut().dpi = next_dpi;
-                }
-
-                if next_dpi >= 50 {
-                    if let Some(dev) = target_dev {
-                        let force_flag = Arc::clone(&app.force_poll_flag);
-                        thread::spawn(move || {
-                            let ok = set_stage_dpi_value(&dev, stage_idx, next_dpi);
-                            log_line(
-                                "HID",
-                                &format!(
-                                    "set_stage_dpi_value(stage={}, {} DPI) -> ok={}",
-                                    stage_idx, next_dpi, ok
-                                ),
-                            );
-                            if let Ok(mut f) = force_flag.lock() {
-                                *f = true;
-                            }
-                        });
-                    }
-                }
+                });
             }
             FlyoutAction::SetPollingHz(hz) => {
                 let target_dev = app.live_device();

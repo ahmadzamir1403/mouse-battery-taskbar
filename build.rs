@@ -14,7 +14,7 @@ const LANG_EN_US: u32 = 0x0409;
 
 const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity version="2.4.0.0" processorArchitecture="amd64" name="MouseBatteryTaskbar" type="win32"/>
+  <assemblyIdentity version="2.4.1.0" processorArchitecture="amd64" name="MouseBatteryTaskbar" type="win32"/>
   <description>Wireless Mouse Battery Taskbar Indicator</description>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">
     <windowsSettings>
